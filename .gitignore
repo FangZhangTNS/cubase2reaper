@@ -1,0 +1,43 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local private fixtures & DAW media (never commit personal projects or audio)
+tests/fixtures.local.yaml
+tests/fixtures/
+work/
+out/
+*.cpr
+*.npr
+*.bak
+*.rpp
+*.rpp-bak
+*.dawproject
+*.wav
+*.flac
+*.mp3
+*.aif
+*.aiff
+*.ogg
+*.mid
+*.midi
+
+# Secrets & env
+.env
+.env.*
+*.key
+*.pem
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

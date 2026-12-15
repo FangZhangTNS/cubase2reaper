@@ -1,0 +1,367 @@
+-- export_midi_and_audit.lua
+-- Executed via: reaper.exe -newinst -nosplash "<project.rpp>" "export_midi_and_audit.lua"
+-- Env vars:
+--   C2R_AUDIT_OUT_JSON   : path to write structured project audit JSON
+--   C2R_AUDIT_OUT_MID    : optional path to write headless SMF Type 1 MIDI export (zero dialog)
+--   C2R_DO_RENDER        : "1" to run Action 42230 (Full-speed Offline render)
+--   C2R_PRELOAD_WAIT_SEC : optional non-blocking defer wait (seconds) before rendering async samplers
+--   C2R_QUIT_AFTER       : "1" to exit REAPER cleanly after writing outputs
+
+local function json_escape(s)
+  s = tostring(s or "")
+  s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t")
+  return '"' .. s .. '"'
+end
+
+local function write_vlq(n)
+  if n < 0 then n = 0 end
+  local bytes = { n & 0x7F }
+  n = n >> 7
+  while n > 0 do
+    table.insert(bytes, 1, (n & 0x7F) | 0x80)
+    n = n >> 7
+  end
+  return string.char(table.unpack(bytes))
+end
+
+local function u16_be(n)
+  return string.char((n >> 8) & 0xFF, n & 0xFF)
+end
+
+local function u32_be(n)
+  return string.char((n >> 24) & 0xFF, (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF)
+end
+
+local function build_smf_track(events)
+  table.sort(events, function(a, b)
+    if a.tick ~= b.tick then return a.tick < b.tick end
+    return (a.order or 0) < (b.order or 0)
+  end)
+  local parts = {}
+  local last_tick = 0
+  for _, ev in ipairs(events) do
+    local dt = math.max(0, math.floor(ev.tick + 0.5) - last_tick)
+    last_tick = last_tick + dt
+    parts[#parts + 1] = write_vlq(dt) .. ev.data
+  end
+  -- End of track meta event
+  parts[#parts + 1] = "\x00\xFF\x2F\x00"
+  local body = table.concat(parts)
+  return "MTrk" .. u32_be(#body) .. body
+end
+
+local function export_midi_headless(out_mid_path, ppq)
+  ppq = ppq or 480
+  local tracks_bin = {}
+
+  -- Track 0: Tempo & Time Signature map
+  local meta_events = {}
+  local num_markers = reaper.CountTempoTimeSigMarkers(0)
+  if num_markers == 0 then
+    local bpm = reaper.Master_GetTempo()
+    local mpq = math.floor(60000000 / math.max(1.0, bpm) + 0.5)
+    local ts_num, ts_den = reaper.TimeMap_GetTimeSigAtTime(0, 0)
+    if not ts_num or ts_num <= 0 then ts_num = 4 end
+    if not ts_den or ts_den <= 0 then ts_den = 4 end
+    local denom_pow = math.floor(math.log(ts_den) / math.log(2) + 0.5)
+    meta_events[#meta_events + 1] = {
+      tick = 0, order = 0,
+      data = string.char(0xFF, 0x51, 0x03, (mpq >> 16) & 0xFF, (mpq >> 8) & 0xFF, mpq & 0xFF)
+    }
+    meta_events[#meta_events + 1] = {
+      tick = 0, order = 1,
+      data = string.char(0xFF, 0x58, 0x04, ts_num & 0xFF, denom_pow & 0xFF, 24, 8)
+    }
+  else
+    local has_tempo_at_zero = false
+    local has_ts_at_zero = false
+    local last_mpq = nil
+    for i = 0, num_markers - 1 do
+      local ok, timepos, _, _, bpm, timesig_num, timesig_denom, _ = reaper.GetTempoTimeSigMarker(0, i)
+      if ok then
+        local qn = reaper.TimeMap2_timeToQN(0, timepos)
+        local tick = math.floor(qn * ppq + 0.5)
+        if bpm and bpm > 0 then
+          local mpq = math.max(1, math.min(16777215, math.floor(60000000 / bpm + 0.5)))
+          if tick == 0 then has_tempo_at_zero = true end
+          if tick == 0 or mpq ~= last_mpq then
+            last_mpq = mpq
+            meta_events[#meta_events + 1] = {
+              tick = tick, order = 0,
+              data = string.char(0xFF, 0x51, 0x03, (mpq >> 16) & 0xFF, (mpq >> 8) & 0xFF, mpq & 0xFF)
+            }
+          end
+        end
+        if timesig_num and timesig_num > 0 and timesig_denom and timesig_denom > 0 then
+          if tick == 0 then has_ts_at_zero = true end
+          local denom_pow = math.floor(math.log(timesig_denom) / math.log(2) + 0.5)
+          meta_events[#meta_events + 1] = {
+            tick = tick, order = 1,
+            data = string.char(0xFF, 0x58, 0x04, timesig_num & 0xFF, denom_pow & 0xFF, 24, 8)
+          }
+        end
+      end
+    end
+    if not has_tempo_at_zero then
+      local bpm = reaper.Master_GetTempo()
+      local mpq = math.max(1, math.min(16777215, math.floor(60000000 / math.max(1.0, bpm) + 0.5)))
+      meta_events[#meta_events + 1] = {
+        tick = 0, order = 0,
+        data = string.char(0xFF, 0x51, 0x03, (mpq >> 16) & 0xFF, (mpq >> 8) & 0xFF, mpq & 0xFF)
+      }
+    end
+    if not has_ts_at_zero then
+      local ts_num, ts_den = reaper.TimeMap_GetTimeSigAtTime(0, 0)
+      if not ts_num or ts_num <= 0 then ts_num = 4 end
+      if not ts_den or ts_den <= 0 then ts_den = 4 end
+      local denom_pow = math.floor(math.log(ts_den) / math.log(2) + 0.5)
+      meta_events[#meta_events + 1] = {
+        tick = 0, order = 1,
+        data = string.char(0xFF, 0x58, 0x04, ts_num & 0xFF, denom_pow & 0xFF, 24, 8)
+      }
+    end
+  end
+  tracks_bin[#tracks_bin + 1] = build_smf_track(meta_events)
+
+  -- Musical tracks
+  local num_tracks = reaper.CountTracks(0)
+  for ti = 0, num_tracks - 1 do
+    local tr = reaper.GetTrack(0, ti)
+    local _, tr_name = reaper.GetTrackName(tr)
+    local evs = {}
+    if tr_name and #tr_name > 0 then
+      evs[#evs + 1] = { tick = 0, order = -1, data = "\xFF\x03" .. write_vlq(#tr_name) .. tr_name }
+    end
+
+    local n_items = reaper.CountTrackMediaItems(tr)
+    local has_midi = false
+    for ii = 0, n_items - 1 do
+      local item = reaper.GetTrackMediaItem(tr, ii)
+      local item_muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE")
+      local take = (item_muted == 0) and reaper.GetActiveTake(item) or nil
+      if take and reaper.TakeIsMIDI(take) then
+        local _, note_cnt, cc_cnt, _ = reaper.MIDI_CountEvts(take)
+        for ni = 0, note_cnt - 1 do
+          local ok, _, muted, start_ppq, end_ppq, chan, pitch, vel = reaper.MIDI_GetNote(take, ni)
+          if ok and not muted then
+            has_midi = true
+            local s_qn = reaper.MIDI_GetProjQNFromPPQPos(take, start_ppq)
+            local e_qn = reaper.MIDI_GetProjQNFromPPQPos(take, end_ppq)
+            local s_tick = math.floor(s_qn * ppq + 0.5)
+            local e_tick = math.max(s_tick + 1, math.floor(e_qn * ppq + 0.5))
+            evs[#evs + 1] = { tick = s_tick, order = 2, data = string.char(0x90 | (chan & 0x0F), pitch & 0x7F, vel & 0x7F) }
+            evs[#evs + 1] = { tick = e_tick, order = 1, data = string.char(0x80 | (chan & 0x0F), pitch & 0x7F, 0) }
+          end
+        end
+        for ci = 0, cc_cnt - 1 do
+          local ok, _, muted, ppqpos, chanmsg, chan, msg2, msg3 = reaper.MIDI_GetCC(take, ci)
+          if ok and not muted then
+            has_midi = true
+            local qn = reaper.MIDI_GetProjQNFromPPQPos(take, ppqpos)
+            local tick = math.floor(qn * ppq + 0.5)
+            local status = (chanmsg & 0xF0) | (chan & 0x0F)
+            if chanmsg == 0xC0 or chanmsg == 0xD0 then
+              evs[#evs + 1] = { tick = tick, order = 0, data = string.char(status, msg2 & 0x7F) }
+            else
+              evs[#evs + 1] = { tick = tick, order = 0, data = string.char(status, msg2 & 0x7F, msg3 & 0x7F) }
+            end
+          end
+        end
+      end
+    end
+    if has_midi then
+      tracks_bin[#tracks_bin + 1] = build_smf_track(evs)
+    end
+  end
+
+  local header = "MThd" .. u32_be(6) .. u16_be(1) .. u16_be(#tracks_bin) .. u16_be(ppq)
+  local fh = assert(io.open(out_mid_path, "wb"))
+  fh:write(header)
+  for _, tb in ipairs(tracks_bin) do
+    fh:write(tb)
+  end
+  fh:close()
+end
+
+local function run_single_project(out_json, out_mid, do_render, save_staged, preload_wait, on_done)
+  local _, proj_fn = reaper.EnumProjects(-1)
+  local num_tracks = reaper.CountTracks(0)
+  local tracks_json = {}
+  local total_items = 0
+  local total_notes = 0
+
+  for ti = 0, num_tracks - 1 do
+    local tr = reaper.GetTrack(0, ti)
+    local _, name = reaper.GetTrackName(tr)
+    local vol = reaper.GetMediaTrackInfo_Value(tr, "D_VOL")
+    local pan = reaper.GetMediaTrackInfo_Value(tr, "D_PAN")
+    local mute = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE")
+    local folder_depth = reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH")
+    local n_items = reaper.CountTrackMediaItems(tr)
+    total_items = total_items + n_items
+    local tr_notes = 0
+    for ii = 0, n_items - 1 do
+      local item = reaper.GetTrackMediaItem(tr, ii)
+      local take = reaper.GetActiveTake(item)
+      if take and reaper.TakeIsMIDI(take) then
+        local _, nc, _, _ = reaper.MIDI_CountEvts(take)
+        tr_notes = tr_notes + nc
+      end
+    end
+    total_notes = total_notes + tr_notes
+
+    local fx_cnt = reaper.TrackFX_GetCount(tr)
+    local fxs = {}
+    for fi = 0, fx_cnt - 1 do
+      local _, fx_name = reaper.TrackFX_GetFXName(tr, fi, "")
+      fxs[#fxs + 1] = json_escape(fx_name)
+    end
+
+    tracks_json[#tracks_json + 1] = string.format(
+      '{"index":%d,"name":%s,"volume":%.6f,"pan":%.6f,"mute":%s,"folder_depth":%d,"item_count":%d,"midi_note_count":%d,"fx":[%s]}',
+      ti, json_escape(name), vol, pan, (mute ~= 0) and "true" or "false",
+      math.floor(folder_depth), n_items, tr_notes, table.concat(fxs, ",")
+    )
+  end
+
+  local mid_exported = false
+  if out_mid and #out_mid > 0 then
+    export_midi_headless(out_mid, 480)
+    mid_exported = true
+  end
+
+  local function finalize_project()
+    local rendered = false
+    if do_render then
+      -- Action 42230: File: Render project, using the most recent render settings, auto-close render dialog
+      reaper.Main_OnCommand(42230, 0)
+      rendered = true
+    end
+
+    if out_json and #out_json > 0 then
+      local payload = string.format(
+        '{"ok":true,"project":%s,"reaper_version":%s,"tempo":%.6f,"track_count":%d,"item_count":%d,"midi_note_count":%d,"midi_exported":%s,"rendered":%s,"tracks":[%s]}',
+        json_escape(proj_fn),
+        json_escape(reaper.GetAppVersion()),
+        reaper.Master_GetTempo(),
+        num_tracks,
+        total_items,
+        total_notes,
+        mid_exported and "true" or "false",
+        rendered and "true" or "false",
+        table.concat(tracks_json, ",")
+      )
+      local fh = assert(io.open(out_json, "wb"))
+      fh:write(payload)
+      fh:close()
+    end
+
+    if save_staged then
+      -- Save staged throwaway copy so switching/quitting never prompts 'Save changes?'
+      reaper.Main_SaveProject(0, false)
+    end
+
+    if on_done then
+      on_done()
+    end
+  end
+
+  local wait_sec = tonumber(preload_wait) or 0
+  if do_render and wait_sec > 0 then
+    -- Non-blocking defer wait so async-loading samplers (e.g. Ample Sound / Kontakt) finish loading samples
+    local start_t = reaper.time_precise()
+    local function wait_tick()
+      if reaper.time_precise() - start_t < wait_sec then
+        reaper.defer(wait_tick)
+        return
+      end
+      finalize_project()
+    end
+    reaper.defer(wait_tick)
+  else
+    finalize_project()
+  end
+end
+
+local function parse_manifest(path)
+  local jobs = {}
+  local fh = io.open(path, "rb")
+  if not fh then return jobs end
+  for line in fh:lines() do
+    line = line:gsub("\r$", "")
+    if #line > 0 then
+      local fields = {}
+      local start_pos = 1
+      while true do
+        local tab_pos = string.find(line, "\t", start_pos, true)
+        if tab_pos then
+          fields[#fields + 1] = string.sub(line, start_pos, tab_pos - 1)
+          start_pos = tab_pos + 1
+        else
+          fields[#fields + 1] = string.sub(line, start_pos)
+          break
+        end
+      end
+      jobs[#jobs + 1] = {
+        rpp = fields[1] or "",
+        out_json = fields[2] or "",
+        out_mid = fields[3] or "",
+        do_render = (fields[4] == "1"),
+        save_staged = (fields[5] ~= "0"),
+        preload_wait = tonumber(fields[6]) or 0,
+      }
+    end
+  end
+  fh:close()
+  return jobs
+end
+
+local function finish_session()
+  if os.getenv("C2R_QUIT_AFTER") == "1" then
+    reaper.Main_OnCommand(40004, 0) -- File: Quit REAPER
+  end
+end
+
+local function run_batch_step(jobs, idx)
+  local job = jobs[idx]
+  if not job then
+    finish_session()
+    return
+  end
+  reaper.UpdateTimeline()
+  run_single_project(job.out_json, job.out_mid, job.do_render, job.save_staged, job.preload_wait, function()
+    local next_job = jobs[idx + 1]
+    if next_job then
+      reaper.Main_openProject("noprompt:" .. next_job.rpp)
+      reaper.defer(function()
+        run_batch_step(jobs, idx + 1)
+      end)
+    else
+      finish_session()
+    end
+  end)
+end
+
+local function main()
+  local manifest = os.getenv("C2R_BATCH_MANIFEST")
+  if manifest and #manifest > 0 then
+    local jobs = parse_manifest(manifest)
+    if #jobs > 0 then
+      run_batch_step(jobs, 1)
+      return
+    end
+  end
+
+  local out_json = os.getenv("C2R_AUDIT_OUT_JSON")
+  local out_mid = os.getenv("C2R_AUDIT_OUT_MID")
+  local do_render = (os.getenv("C2R_DO_RENDER") == "1")
+  local save_staged = (os.getenv("C2R_SAVE_BEFORE_QUIT") == "1")
+  local preload_wait = tonumber(os.getenv("C2R_PRELOAD_WAIT_SEC")) or 0
+  run_single_project(out_json, out_mid, do_render, save_staged, preload_wait, finish_session)
+end
+
+-- Defer 1 UI tick + UpdateTimeline so REAPER finishes initializing non-120 BPM TimeMap before reading QN/tempo
+reaper.defer(function()
+  reaper.UpdateTimeline()
+  main()
+end)

@@ -1,0 +1,22 @@
+# Copy this file to tests/fixtures.local.yaml (gitignored) and point to local .cpr test projects.
+reaper_exe: "C:\\Path\\To\\REAPER\\reaper.exe"
+reaper_cfgfile: "C:\\Path\\To\\REAPER\\reaper.ini"
+cubase_exe: "C:\\Program Files\\Steinberg\\Cubase 16\\Cubase 16.exe"
+ykms_python: "C:\\Path\\To\\yoka-cubase-mcp\\.venv\\Scripts\\python.exe"
+ykms_script: "C:\\Path\\To\\yoka-cubase-mcp\\ykms.py"
+vst_inventory: "C:\\Path\\To\\vst_inventory.json"
+
+fixtures:
+  - id: audio_short
+    kind: audio_only
+    cpr: "D:\\Projects\\SampleAudio\\SampleAudio.cpr"
+    ref_audio: "D:\\Projects\\SampleAudio\\mixdown.wav"
+  - id: midi_piano
+    kind: midi_only
+    cpr: "D:\\Projects\\SampleMidi\\SampleMidi.cpr"
+    ref_mid: "D:\\Projects\\SampleMidi\\reference.mid"
+  - id: hybrid_vst
+    kind: hybrid_vst
+    cpr: "D:\\Projects\\SampleHybrid\\SampleHybrid.cpr"
+    ref_mid: "D:\\Projects\\SampleHybrid\\reference.mid"
+    ref_audio: "D:\\Projects\\SampleHybrid\\mixdown.wav"
