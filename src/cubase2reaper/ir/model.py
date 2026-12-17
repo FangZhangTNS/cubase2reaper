@@ -163,6 +163,9 @@ class AudioClipRef:
     channels: int = 2
     bit_depth: int = 24
     total_frames: int = 0
+    musical_mode: bool = False  # True when Cubase PAudioClip carries PAudioWarpScale (event length/offset in 480-PPQ ticks)
+    source_bpm: float = 0.0  # Original clip BPM from PGridDefinition or PAudioWarpScale
+    warp_anchors: list[tuple[float, float]] = field(default_factory=list)  # (sample_frame, tick_480ppq)
 
 
 @dataclass(slots=True)
@@ -171,9 +174,13 @@ class AudioEvent:
     start_tick: float
     length_frames: float
     src_offset_frames: float = 0.0
+    length_ticks: float | None = None  # Non-None for Cubase Musical Mode clips (timeline length in 480-PPQ ticks)
+    src_offset_ticks: float | None = None  # Non-None for Cubase Musical Mode clips (source offset in 480-PPQ ticks)
     linear_gain: float = 1.0
     fade_in_sec: float = 0.0
     fade_out_sec: float = 0.0
+    fade_in_ticks: float = 0.0
+    fade_out_ticks: float = 0.0
     fade_in_curve: float = 0.5  # Cubase 0.0..1.0 (0.5 = linear)
     fade_out_curve: float = 0.5
     clip: AudioClipRef | None = None

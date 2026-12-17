@@ -123,6 +123,18 @@ def build_conversion_report(
         if p["migration_reason"]
     ]
 
+    musical_mode_audio_events = sum(
+        1 for t in project.tracks for ae in t.audio_events if ae.length_ticks is not None
+    )
+    muted_sysex_events = sum(
+        1 for t in project.tracks for p in t.midi_parts for sx in p.sysex_events if sx.muted and sx.data
+    )
+    skipped_features = list(project.skipped_features)
+    if muted_sysex_events > 0 and not any("Muted SysEx" in s for s in skipped_features):
+        skipped_features.append(
+            f"Muted SysEx events ({muted_sysex_events}) omitted: REAPER .rpp <X> does not persist per-event SysEx mute flags"
+        )
+
     return {
         "source_cpr": project.source_path,
         "output_rpp": str(rpp_path.resolve()),
@@ -138,6 +150,8 @@ def build_conversion_report(
         "total_midi_notes": total_notes,
         "total_midi_cc": total_cc,
         "total_audio_events": total_audio_events,
+        "musical_mode_audio_events": musical_mode_audio_events,
+        "muted_sysex_events": muted_sysex_events,
         "total_plugins": total_plugins,
         "total_sends": total_sends,
         "total_automation_points": total_auto_points,
@@ -157,7 +171,7 @@ def build_conversion_report(
         "master_plugins": master_plugs_summary,
         "missing_audio_files": sorted(set(missing_audio)),
         "warnings": project.warnings,
-        "skipped_features": project.skipped_features,
+        "skipped_features": skipped_features,
         "tracks": tracks_summary,
     }
 

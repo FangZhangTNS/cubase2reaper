@@ -371,7 +371,7 @@ def test_midi_aftertouch_sysex_rack_channel_and_relative_audio(tmp_path: Path) -
     rpp = out_rpp.read_text(encoding="utf-8")
     assert "d0 5a 00" in rpp  # Channel Pressure value 90 (0x5a)
     assert "a0 3c 4b" in rpp  # Poly Aftertouch pitch 60 (0x3c), value 75 (0x4b)
-    assert "<X 0 0" in rpp and base64.b64encode(b"\x7e\x7f\x09\x01").decode("ascii") in rpp
+    assert "<X 0 0" in rpp and base64.b64encode(b"\xf0\x7e\x7f\x09\x01\xf7").decode("ascii") in rpp
     assert 'FILE "Audio/vox.wav"' in rpp
     assert "FADEIN 1 0.100000 0 1 0 0.5000 0" in rpp
     assert "FADEOUT 1 0.200000 0 1 0 -0.5000 0" in rpp

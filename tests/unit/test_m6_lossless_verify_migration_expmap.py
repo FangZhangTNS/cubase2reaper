@@ -720,3 +720,164 @@ def test_real_cubase_marker_layout_and_pattern_sequencer_decoding(tmp_path: Path
     assert any("ORPHAN DRUMS" in s for s in proj.skipped_features)
 
 
+def test_musical_mode_audio_clip_length_offset_playrate_and_fades(tmp_path: Path) -> None:
+    """PAudioWarpScale clips store MAudioEvent length/offset/fades in 480-PPQ ticks, not sample frames."""
+    def cstr_z(s: str) -> bytes:
+        b = s.encode("utf-8") + b"\x00"
+        return struct.pack(">I", len(b)) + b
+
+    def cstr_bom(s: str) -> bytes:
+        b = s.encode("utf-8") + b"\x00\xef\xbb\xbf"
+        return struct.pack(">I", len(b)) + b
+
+    def cls_node(name: str, ver: int, body: bytes) -> bytes:
+        return b"\xff\xff\xff\xff" + cstr_z(name) + struct.pack(">HI", ver, len(body)) + body
+
+    # 4-bar 128 BPM loop @ 44100 Hz = 330750 frames == 7680 ticks; placed in 122 BPM project (4 bars = 7.868852s)
+    fn_node = cls_node("FNPath", 0, cstr_bom("loop_128.wav") + b"C:\\Audio\x00")
+    af_node = cls_node("AudioFile", 1, struct.pack(">QHHHf", 330750, 24, 0, 2, 44100.0) + b"\x00" * 8)
+    pg_node = cls_node("PGridDefinition", 0, struct.pack(">IIIf", 4, 4, 16, 128.0))
+    ws_node = cls_node("PAudioWarpScale", 2, struct.pack(">Idddd", 2, 0.0, 0.0, 330750.0, 7680.0))
+    clip_node = cls_node("PAudioClip", 4, cstr_bom("loop_128") + fn_node + pg_node + ws_node + af_node)
+
+    # Event 1: full 4-bar loop (7680 ticks) @ bar 5 (7680 ticks), offset 0, fade-in 48 ticks
+    fi_node = cls_node("MFadeIn", 0, b"\x00" * 52 + struct.pack(">dddd", 48.0, 0.0, 1.0, 0.5))
+    ev1 = cls_node("MAudioEvent", 6, struct.pack(">Hddd", 0, 7680.0, 7680.0, 0.0) + clip_node + fi_node)
+    # Event 2: 3-bar slice (5760 ticks) starting at 1-bar offset (1920 ticks into 128 BPM WAV = 1.875s)
+    ev2 = cls_node(
+        "MAudioEvent",
+        6,
+        struct.pack(">Hddd", 0, 15360.0, 5760.0, 1920.0) + b"\x00" * 8 + cstr_bom("loop_128") + struct.pack(">If", 0, 1.0),
+    )
+
+    tr_node = cls_node("MAudioTrackEvent", 3, cls_node("MListNode", 0, cstr_bom("DR Hat Back Loop") + ev1 + ev2))
+    tempo_ev = cls_node("MTempoTrackEvent", 2, struct.pack(">IfddH", 1, 60.0 / 122.0, 0.0, 0.0, 0))
+    sig_ev = cls_node("MSignatureTrackEvent", 3, struct.pack(">IIHHQ", 1, 0, 4, 4, 0))
+    arr_arch = cls_node("PArrangement", 3, cls_node("MTrackList", 0, tempo_ev + sig_ev + tr_node))
+    ver_root = cstr_z("Version") + struct.pack(">I", len("PAppVersion")) + b"PAppVersion"
+    ver_arch = cls_node("PAppVersion", 2, b"Cubase\x00Version 16.0.5\x00WIN64\x00UTF-8\x00")
+    arr_root = cstr_z("Arrangement1") + struct.pack(">I", len("PArrangement")) + b"PArrangement"
+    body = (
+        b"ROOT" + struct.pack(">I", len(ver_root)) + ver_root
+        + b"ARCH" + struct.pack(">I", len(ver_arch)) + ver_arch
+        + b"ROOT" + struct.pack(">I", len(arr_root)) + arr_root
+        + b"ARCH" + struct.pack(">I", len(arr_arch)) + arr_arch
+    )
+    cpr = tmp_path / "musical_audio.cpr"
+    cpr.write_bytes(b"RIFF" + struct.pack(">I", len(body) + 4) + b"NUND" + body)
+
+    proj = parse_cpr(cpr)
+    evs = proj.tracks[0].audio_events
+    assert len(evs) == 2
+    assert evs[0].clip is not None and evs[0].clip.musical_mode is True
+    assert evs[0].clip.source_bpm == pytest.approx(128.0, abs=1e-3)
+    assert evs[0].length_ticks == pytest.approx(7680.0)
+    assert evs[0].fade_in_ticks == pytest.approx(48.0)
+    assert evs[1].length_ticks == pytest.approx(5760.0)
+    assert evs[1].src_offset_ticks == pytest.approx(1920.0)
+
+    rpp = emit_rpp(proj, catalog=VstCatalog(), include_vst_state=False)
+    lengths = [float(x) for x in re.findall(r"LENGTH ([0-9.]+)", rpp)]
+    soffs = [float(x) for x in re.findall(r"SOFFS ([0-9.]+)", rpp)]
+    playrates = [float(x) for x in re.findall(r"PLAYRATE ([0-9.]+) 1 0 -1 0 0\.0025", rpp)]
+    fadeins = [float(x) for x in re.findall(r"FADEIN \d+ ([0-9.]+)", rpp)]
+    # 4 bars @ 122 BPM = 16 * 60 / 122 = 7.868852s (NOT 7680/44100 = 0.174s!)
+    # 3 bars @ 122 BPM = 12 * 60 / 122 = 5.901639s; SOFFS = 4 beats @ 128 BPM = 1.875s
+    assert len(lengths) == 2
+    assert lengths[0] == pytest.approx(16.0 * 60.0 / 122.0, abs=1e-5)
+    assert lengths[1] == pytest.approx(12.0 * 60.0 / 122.0, abs=1e-5)
+    assert len(soffs) == 2
+    assert soffs[0] == pytest.approx(0.0, abs=1e-6)
+    assert soffs[1] == pytest.approx(1.875, abs=1e-5)
+    # PLAYRATE = 122 / 128 = 0.953125
+    assert len(playrates) == 2
+    assert playrates[0] == pytest.approx(122.0 / 128.0, abs=1e-5)
+    assert playrates[1] == pytest.approx(122.0 / 128.0, abs=1e-5)
+    # 48 ticks (0.1 beat) @ 122 BPM = 0.049180s
+    assert fadeins[0] == pytest.approx(0.1 * 60.0 / 122.0, abs=1e-5)
+
+
+def test_sysex_full_f0_f7_framing_and_muted_sysex_honest_reporting(tmp_path: Path) -> None:
+    """Normal SysEx must emit full F0..F7 Base64; unframed SysEx FAILS audit; muted SysEx cannot report PASS."""
+    from cubase2reaper.ir.model import MidiSysEx
+
+    # 1. Normal unmuted SysEx: emitter frames raw body with F0..F7; audit PASSES; unframed <X> FAILS
+    proj_ok = ProjectIR(
+        name="sysex_framed",
+        source_path="sx.cpr",
+        ppq=480,
+        tempos=[TempoPoint(0.0, 120.0)],
+        tracks=[
+            Track(
+                name="Synth",
+                kind="midi",
+                midi_parts=[
+                    MidiPart(
+                        name="P1",
+                        start_tick=0.0,
+                        length_ticks=960.0,
+                        notes=[MidiNote(0.0, 240.0, 0, 60, 100, release_velocity=64)],
+                        sysex_events=[MidiSysEx(tick=60.0, data=b"\x7d\x01\x02\x03", muted=False)],
+                    )
+                ],
+            )
+        ],
+    )
+    rpp_ok = write_rpp(proj_ok, tmp_path / "sx_ok.rpp", catalog=VstCatalog(), include_vst_state=False)
+    rpp_txt = rpp_ok.read_text(encoding="utf-8")
+    framed_b64 = base64.b64encode(b"\xf0\x7d\x01\x02\x03\xf7").decode("ascii")
+    unframed_b64 = base64.b64encode(b"\x7d\x01\x02\x03").decode("ascii")
+    assert framed_b64 in rpp_txt
+    assert unframed_b64 not in rpp_txt
+
+    audit_ok = audit_cpr_vs_rpp(proj_ok, rpp_ok)
+    assert audit_ok["status"] == "PASS", audit_ok
+    assert audit_ok["sysex_mismatches"] == 0 and audit_ok["unframed_sysex"] == 0
+
+    # Replace framed Base64 with unframed payload -> audit MUST FAIL (never fabricate F0..F7)
+    bad_sx_rpp = tmp_path / "sx_unframed.rpp"
+    bad_sx_rpp.write_text(rpp_txt.replace(framed_b64, unframed_b64), encoding="utf-8")
+    audit_bad = audit_cpr_vs_rpp(proj_ok, bad_sx_rpp)
+    assert audit_bad["status"] == "FAIL", audit_bad
+    assert audit_bad["unframed_sysex"] == 1 and audit_bad["sysex_mismatches"] >= 1
+
+    # 2. Muted SysEx: omitted from RPP (never fired unmuted), reported in skipped_features, audit returns WARN (never PASS)
+    proj_mut = ProjectIR(
+        name="sysex_muted",
+        source_path="sx_mut.cpr",
+        ppq=480,
+        tempos=[TempoPoint(0.0, 120.0)],
+        tracks=[
+            Track(
+                name="Synth",
+                kind="midi",
+                midi_parts=[
+                    MidiPart(
+                        name="P1",
+                        start_tick=0.0,
+                        length_ticks=960.0,
+                        notes=[MidiNote(0.0, 240.0, 0, 60, 100, release_velocity=64)],
+                        sysex_events=[MidiSysEx(tick=60.0, data=b"\xf0\x7d\x01\x02\x03\xf7", muted=True)],
+                    )
+                ],
+            )
+        ],
+    )
+    rpp_mut = write_rpp(proj_mut, tmp_path / "sx_mut.rpp", catalog=VstCatalog(), include_vst_state=False)
+    assert "<X " not in rpp_mut.read_text(encoding="utf-8")
+    rep_mut = build_conversion_report(proj_mut, rpp_mut, catalog=VstCatalog())
+    assert rep_mut["muted_sysex_events"] == 1
+    assert any("Muted SysEx" in s for s in rep_mut["skipped_features"])
+
+    audit_mut = audit_cpr_vs_rpp(proj_mut, rpp_mut)
+    assert audit_mut["status"] == "WARN", audit_mut
+    assert audit_mut["unrepresentable_muted_sysex"] == 1
+    assert audit_mut["reason"] == "muted_sysex_unrepresentable_in_rpp"
+
+    # If an RPP wrongly emits that muted SysEx as an unmuted <X>, audit MUST FAIL!
+    audit_mut_wrong = audit_cpr_vs_rpp(proj_mut, rpp_ok)
+    assert audit_mut_wrong["status"] == "FAIL", audit_mut_wrong
+    assert audit_mut_wrong["sysex_mismatches"] == 1
+
+
+

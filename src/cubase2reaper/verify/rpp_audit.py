@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import struct
@@ -76,6 +76,7 @@ class RppMidiItem:
     ppq: int
     events: list[tuple[int, bytes, bool]]  # (cumulative_tick_in_item_ppq, raw_midi_bytes, muted)
     muted: bool = False
+    unframed_sysex: list[tuple[int, bytes]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -106,6 +107,7 @@ def parse_rpp_midi(rpp_path: str | Path) -> ParsedRppMidi:
     cur_len: float | None = None
     cur_muted = False
     cur_events: list[tuple[int, bytes, bool]] = []
+    cur_unframed_sysex: list[tuple[int, bytes]] = []
     cur_tick = 0
     cur_ppq = 0
 
@@ -155,6 +157,7 @@ def parse_rpp_midi(rpp_path: str | Path) -> ParsedRppMidi:
                     if cur_muted:
                         muted_parts_count += 1
                     cur_events = []
+                    cur_unframed_sysex = []
                     cur_tick = 0
                     cur_ppq = 0
             elif parent == "SOURCE" and in_midi:
@@ -170,7 +173,11 @@ def parse_rpp_midi(rpp_path: str | Path) -> ParsedRppMidi:
                     cur_tick += int(fields[1])
                     b64_line = next(stream, "").strip()
                     raw_sx = base64.b64decode(b64_line, validate=True)
-                    cur_events.append((cur_tick, b"\xf0" + raw_sx + b"\xf7", False))
+                    # REAPER <X> SysEx payloads must carry full F0 ... F7 framing; never fabricate missing framing.
+                    if len(raw_sx) >= 2 and raw_sx[0] == 0xF0 and raw_sx[-1] == 0xF7:
+                        cur_events.append((cur_tick, raw_sx, False))
+                    else:
+                        cur_unframed_sysex.append((cur_tick, raw_sx))
                 elif tag == ">":
                     if cur_ppq <= 0 or not cur_events or cur_events[-1][1] != b"\xb0\x7b\x00":
                         raise ValueError("Missing MIDI source terminator (b0 7b 00)")
@@ -184,6 +191,7 @@ def parse_rpp_midi(rpp_path: str | Path) -> ParsedRppMidi:
                             ppq=cur_ppq,
                             events=cur_events,
                             muted=cur_muted,
+                            unframed_sysex=cur_unframed_sysex,
                         )
                     )
                     in_midi = False
@@ -472,6 +480,9 @@ def audit_cpr_vs_rpp(
         "program_change_mismatches": 0,
         "aftertouch_mismatches": 0,
         "sysex_mismatches": 0,
+        "unframed_sysex": 0,
+        "muted_sysex_events": 0,
+        "unrepresentable_muted_sysex": 0,
         "sample_diffs": [],
     }
 
@@ -679,14 +690,42 @@ def audit_cpr_vs_rpp(
                 (at.channel & 0x0F, (at.pitch & 0x7F) if at.pitch is not None else None, at.value & 0x7F, bool(at.muted), at.tick)
                 for at in part.aftertouches
             ]
-            exp_sxs = []
+            if item.unframed_sysex:
+                for u_tick, u_raw in item.unframed_sysex:
+                    result["unframed_sysex"] += 1
+                    result["sysex_mismatches"] += 1
+                    _add_diff(
+                        {
+                            "track": tr_idx,
+                            "part": part_idx,
+                            "type": "unframed_sysex",
+                            "tick": round(origin_tick + u_tick * ppq / item.ppq, 3),
+                            "hex": u_raw.hex(),
+                        }
+                    )
+
+            exp_sxs: list[tuple[bytes, float]] = []
             for sx in part.sysex_events:
                 if not sx.data:
                     continue
                 body = sx.data[1:] if sx.data.startswith(b"\xf0") else sx.data
                 body = body[:-1] if body.endswith(b"\xf7") else body
-                if body:
-                    exp_sxs.append((body, sx.tick))
+                if not body:
+                    continue
+                if sx.muted:
+                    result["muted_sysex_events"] += 1
+                    result["unrepresentable_muted_sysex"] += 1
+                    _add_diff(
+                        {
+                            "track": tr_idx,
+                            "part": part_idx,
+                            "type": "unrepresentable_muted_sysex",
+                            "tick": round(sx.tick, 3),
+                            "hex": (b"\xf0" + body + b"\xf7").hex(),
+                        }
+                    )
+                    continue
+                exp_sxs.append((body, sx.tick))
 
             result["cc_mismatches"] += _check_channel_events(exp_ccs, obs_ccs)
             result["pitch_bend_mismatches"] += _check_channel_events(exp_pbs, obs_pbs)
@@ -713,8 +752,10 @@ def audit_cpr_vs_rpp(
     )
     if hard_fail:
         result["status"] = "FAIL"
-    elif result["trimmed_overlaps"] > 0:
+    elif result["trimmed_overlaps"] > 0 or result["unrepresentable_muted_sysex"] > 0:
         result["status"] = "WARN"
+        if result["unrepresentable_muted_sysex"] > 0:
+            result["reason"] = "muted_sysex_unrepresentable_in_rpp"
     else:
         result["status"] = "PASS"
     return result

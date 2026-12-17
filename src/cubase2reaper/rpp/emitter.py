@@ -612,19 +612,21 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = Fa
             events.append((t_rel, 0, seq, bool(at.muted), f"{0xA0 | ch:02x} {at.pitch & 0x7F:02x} {at.value & 0x7F:02x}"))
 
     for sx in part.sysex_events:
-        if not sx.data:
+        if sx.muted or not sx.data:
+            # REAPER .rpp <X> blocks have no persistent per-event mute bit (verified on REAPER 7.79);
+            # omit muted SysEx rather than firing it as an active unmuted message.
             continue
         t_rel = max(0, round((sx.tick - item_start_tick) * scale))
-        raw_sx = sx.data
-        if raw_sx.startswith(b"\xf0"):
-            raw_sx = raw_sx[1:]
-        if raw_sx.endswith(b"\xf7"):
-            raw_sx = raw_sx[:-1]
-        if raw_sx:
-            b64_sx = base64.b64encode(raw_sx).decode("ascii")
+        framed_sx = sx.data
+        if not framed_sx.startswith(b"\xf0"):
+            framed_sx = b"\xf0" + framed_sx
+        if not framed_sx.endswith(b"\xf7"):
+            framed_sx = framed_sx + b"\xf7"
+        if len(framed_sx) > 2:
+            b64_sx = base64.b64encode(framed_sx).decode("ascii")
             seq = sx.event_order if sx.event_order >= 0 else next_seq
             next_seq += 1
-            events.append((t_rel, 0, seq, bool(sx.muted), f"__SYSEX__:{b64_sx}"))
+            events.append((t_rel, 0, seq, False, f"__SYSEX__:{b64_sx}"))
 
     events.sort(key=lambda x: (x[0], x[1], x[2]))
 
@@ -668,8 +670,33 @@ def _emit_audio_item(
 ) -> list[str]:
     sr = ev.clip.sample_rate if (ev.clip and ev.clip.sample_rate > 0) else float(project.sample_rate)
     pos_sec = _tick_to_reaper_seconds(project, ev.start_tick)
-    len_sec = max(0.001, ev.length_frames / sr)
-    soffs_sec = max(0.0, ev.src_offset_frames / sr)
+    playrate = 1.0
+    if ev.length_ticks is not None and ev.length_ticks > 0.0:
+        # Cubase Musical Mode (PAudioWarpScale): event length and fades are in 480-PPQ musical ticks
+        end_sec = _tick_to_reaper_seconds(project, ev.start_tick + ev.length_ticks)
+        len_sec = max(0.001, end_sec - pos_sec)
+        soffs_sec = max(0.0, ev.src_offset_frames / sr)
+        src_len_sec = ev.length_frames / sr
+        if src_len_sec > 0.0 and len_sec > 0.0:
+            cand_rate = src_len_sec / len_sec
+            if 0.1 <= cand_rate <= 10.0:
+                playrate = cand_rate
+        fi_sec = (
+            max(0.0, _tick_to_reaper_seconds(project, ev.start_tick + ev.fade_in_ticks) - pos_sec)
+            if ev.fade_in_ticks > 0.0
+            else ev.fade_in_sec
+        )
+        fo_sec = (
+            max(0.0, end_sec - _tick_to_reaper_seconds(project, ev.start_tick + ev.length_ticks - ev.fade_out_ticks))
+            if ev.fade_out_ticks > 0.0
+            else ev.fade_out_sec
+        )
+    else:
+        len_sec = max(0.001, ev.length_frames / sr)
+        soffs_sec = max(0.0, ev.src_offset_frames / sr)
+        fi_sec = ev.fade_in_sec
+        fo_sec = ev.fade_out_sec
+
     file_path = ev.clip.file_path if ev.clip else ""
     src_type = _source_type_for_path(file_path)
     if file_path and audio_base_dir is not None:
@@ -693,11 +720,17 @@ def _emit_audio_item(
         "      LOOP 0",
         f"      SOFFS {soffs_sec:.9f}",
         f"      VOLPAN {ev.linear_gain:.6f} 0 1 -1",
-        f"      FADEIN {fi_shape} {ev.fade_in_sec:.6f} 0 1 0 {fi_curv:.4f} 0",
-        f"      FADEOUT {fo_shape} {ev.fade_out_sec:.6f} 0 1 0 {fo_curv:.4f} 0",
-        f"      MUTE {1 if ev.muted else 0} 0",
-        f"      NAME {_rpp_quote(ev.name)}",
     ]
+    if abs(playrate - 1.0) > 1e-4:
+        lines.append(f"      PLAYRATE {playrate:.9f} 1 0 -1 0 0.0025")
+    lines.extend(
+        [
+            f"      FADEIN {fi_shape} {fi_sec:.6f} 0 1 0 {fi_curv:.4f} 0",
+            f"      FADEOUT {fo_shape} {fo_sec:.6f} 0 1 0 {fo_curv:.4f} 0",
+            f"      MUTE {1 if ev.muted else 0} 0",
+            f"      NAME {_rpp_quote(ev.name)}",
+        ]
+    )
     if posix_path:
         lines.extend(
             [

@@ -665,6 +665,49 @@ def _build_local_audio_index(project_dir: Path) -> dict[str, Path]:
     return idx
 
 
+def _parse_warp_anchors(data: bytes, ws_node: ArchNode) -> list[tuple[float, float]]:
+    """Parse Cubase PAudioWarpScale anchor points: u32_be count + count * (>dd sample_frame, tick_480ppq)."""
+    if ws_node.size < 4:
+        return []
+    seg = data[ws_node.start : ws_node.end]
+    cnt = _u32(seg, 0)
+    if cnt == 0 or cnt > 100_000 or 4 + cnt * 16 > len(seg):
+        return []
+    anchors: list[tuple[float, float]] = []
+    for i in range(cnt):
+        sample_f, tick_f = struct.unpack_from(">dd", seg, 4 + i * 16)
+        if math.isfinite(sample_f) and math.isfinite(tick_f) and sample_f >= -1e-6 and tick_f >= -1e-6:
+            anchors.append((max(0.0, float(sample_f)), max(0.0, float(tick_f))))
+    return anchors
+
+
+def _warp_tick_to_sample(clip: AudioClipRef, tick: float) -> float:
+    """Map a Musical Mode clip tick (480 PPQ) to its source WAV sample frame via PAudioWarpScale or source_bpm."""
+    if tick <= 0.0:
+        return 0.0
+    anchors = clip.warp_anchors
+    if len(anchors) >= 2:
+        # Piecewise linear interpolation along sorted (sample, tick) warp anchors
+        if tick <= anchors[0][1]:
+            if anchors[0][1] > 1e-6:
+                return anchors[0][0] * (tick / anchors[0][1])
+            return anchors[0][0]
+        for (s0, t0), (s1, t1) in zip(anchors, anchors[1:]):
+            if tick <= t1 and t1 > t0 + 1e-9:
+                frac = (tick - t0) / (t1 - t0)
+                return s0 + frac * (s1 - s0)
+        # Extrapolate past last anchor using last non-degenerate segment (or overall span)
+        s0, t0 = anchors[-2]
+        s1, t1 = anchors[-1]
+        if t1 <= t0 + 1e-9:
+            s0, t0 = anchors[0]
+        if t1 > t0 + 1e-9:
+            return s1 + (tick - t1) * ((s1 - s0) / (t1 - t0))
+    bpm = clip.source_bpm if clip.source_bpm > 0.0 else 120.0
+    sr = clip.sample_rate if clip.sample_rate > 0.0 else 48000.0
+    return (tick / DEFAULT_PPQ) * (60.0 / bpm) * sr
+
+
 def _parse_audio_clip(
     data: bytes,
     clip_node: ArchNode,
@@ -696,6 +739,24 @@ def _parse_audio_clip(
         if 8000.0 <= sr_val <= 384000.0:
             sample_rate = float(sr_val)
 
+    ws_node = next((n for n in clip_node.walk() if n.cls == "PAudioWarpScale"), None)
+    musical_mode = ws_node is not None
+    warp_anchors = _parse_warp_anchors(data, ws_node) if ws_node is not None else []
+
+    source_bpm = 0.0
+    pg_node = next((n for n in clip_node.walk() if n.cls == "PGridDefinition"), None)
+    if pg_node is not None and pg_node.size >= 16:
+        bpm_val = struct.unpack_from(">f", data, pg_node.start + 12)[0]
+        if math.isfinite(bpm_val) and 10.0 <= bpm_val <= 999.0:
+            source_bpm = float(bpm_val)
+    if source_bpm <= 0.0 and len(warp_anchors) >= 2 and sample_rate > 0.0:
+        ds = warp_anchors[-1][0] - warp_anchors[0][0]
+        dt = warp_anchors[-1][1] - warp_anchors[0][1]
+        if ds > 0.0 and dt > 0.0:
+            cand_bpm = 60.0 * (dt / DEFAULT_PPQ) / (ds / sample_rate)
+            if math.isfinite(cand_bpm) and 10.0 <= cand_bpm <= 999.0:
+                source_bpm = float(cand_bpm)
+
     return AudioClipRef(
         name=clip_name or filename or "AudioClip",
         file_path=file_path,
@@ -703,6 +764,9 @@ def _parse_audio_clip(
         channels=channels if 1 <= channels <= 64 else 2,
         bit_depth=bit_depth if bit_depth in (8, 16, 24, 32, 64) else 24,
         total_frames=int(total_frames),
+        musical_mode=musical_mode,
+        source_bpm=source_bpm,
+        warp_anchors=warp_anchors,
     )
 
 
@@ -721,8 +785,8 @@ def _decode_audio_event(
         return None
     ev_flags = struct.unpack_from(">H", data, ev_node.start)[0]
     ev_muted = bool(ev_flags & 0x0002)
-    start_pos, length_frames, src_offset_frames = struct.unpack_from(">ddd", data, ev_node.start + 2)
-    if not (math.isfinite(start_pos) and math.isfinite(length_frames) and length_frames > 0):
+    start_pos, raw_length, raw_src_offset = struct.unpack_from(">ddd", data, ev_node.start + 2)
+    if not (math.isfinite(start_pos) and math.isfinite(raw_length) and raw_length > 0):
         return None
     start_tick = sec_to_tick(start_pos) if (is_linear and sec_to_tick is not None) else start_pos
 
@@ -761,37 +825,64 @@ def _decode_audio_event(
         if math.isfinite(g) and 0.0 < g <= 16.0:
             linear_gain = float(g)
 
+    is_musical_clip = bool(clip is not None and clip.musical_mode)
+    sr = clip.sample_rate if clip and clip.sample_rate > 0 else 48000.0
+    length_ticks: float | None = None
+    src_offset_ticks: float | None = None
+    if is_musical_clip and clip is not None:
+        length_ticks = float(raw_length)
+        src_offset_ticks = max(0.0, float(raw_src_offset)) if math.isfinite(raw_src_offset) else 0.0
+        src_start_f = _warp_tick_to_sample(clip, src_offset_ticks)
+        src_end_f = _warp_tick_to_sample(clip, src_offset_ticks + length_ticks)
+        length_frames = max(1.0, src_end_f - src_start_f)
+        src_offset_frames = max(0.0, src_start_f)
+    else:
+        length_frames = float(raw_length)
+        src_offset_frames = max(0.0, float(raw_src_offset)) if math.isfinite(raw_src_offset) else 0.0
+
     fade_in_sec = 0.0
     fade_out_sec = 0.0
+    fade_in_ticks = 0.0
+    fade_out_ticks = 0.0
     fade_in_curve = 0.5
     fade_out_curve = 0.5
-    sr = clip.sample_rate if clip and clip.sample_rate > 0 else 48000.0
     for fnode in ev_node.children:
         if fnode.cls in ("MFadeIn", "MFadeOut") and fnode.size >= 40:
-            # Active MFadeIn/MFadeOut nodes end with 32B: >dddd (fade_frames, 0.0, 1.0, curve_0..1)
+            # Active MFadeIn/MFadeOut nodes end with 32B: >dddd (fade_len, 0.0, 1.0, curve_0..1)
+            # In Musical Mode clips fade_len is in 480-PPQ ticks; otherwise in audio sample frames.
             val, c0, c1, c2 = struct.unpack_from(">dddd", data, fnode.end - 32)
             if (
                 math.isfinite(val)
                 and abs(c0) < 1e-6
                 and abs(c1 - 1.0) < 1e-6
                 and 0.0 <= c2 <= 1.0
-                and 0.0 < val < length_frames
+                and 0.0 < val < raw_length
             ):
                 if fnode.cls == "MFadeIn":
-                    fade_in_sec = val / sr
+                    if is_musical_clip:
+                        fade_in_ticks = float(val)
+                    else:
+                        fade_in_sec = val / sr
                     fade_in_curve = float(c2)
                 else:
-                    fade_out_sec = val / sr
+                    if is_musical_clip:
+                        fade_out_ticks = float(val)
+                    else:
+                        fade_out_sec = val / sr
                     fade_out_curve = float(c2)
 
     return AudioEvent(
         name=ev_name,
         start_tick=max(0.0, start_tick),
-        length_frames=float(length_frames),
-        src_offset_frames=max(0.0, float(src_offset_frames)),
+        length_frames=length_frames,
+        src_offset_frames=src_offset_frames,
+        length_ticks=length_ticks,
+        src_offset_ticks=src_offset_ticks,
         linear_gain=linear_gain,
         fade_in_sec=fade_in_sec,
         fade_out_sec=fade_out_sec,
+        fade_in_ticks=fade_in_ticks,
+        fade_out_ticks=fade_out_ticks,
         fade_in_curve=fade_in_curve,
         fade_out_curve=fade_out_curve,
         clip=clip,
@@ -2705,6 +2796,13 @@ def parse_cpr(path: str | Path) -> ProjectIR:
         skipped.append("AudioWarp / Elastique time-stretch & Hitpoints (Cubase-proprietary)")
     if "PChordTrackParam" in cls_set:
         skipped.append("Chord Track / Scale Assistant metadata (Cubase-proprietary)")
+    muted_sysex_cnt = sum(
+        1 for tr in tracks for mp in tr.midi_parts for sx in mp.sysex_events if sx.muted and sx.data
+    )
+    if muted_sysex_cnt > 0:
+        skipped.append(
+            f"Muted SysEx events ({muted_sysex_cnt}) omitted: REAPER .rpp <X> does not persist per-event SysEx mute flags"
+        )
 
     # Extract any embedded Cubase Expression Maps (<InstrumentMap> XML) and bind matching tracks
     expression_maps = extract_expression_maps_from_cpr_bytes(data, source_path=str(cpr_path))
