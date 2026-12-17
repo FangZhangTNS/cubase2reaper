@@ -119,6 +119,14 @@ def _extract_vst2_fourid_from_guid(guid: str) -> int | None:
     return None
 
 
+@dataclass(slots=True)
+class PluginResolution:
+    entry: VstCatalogEntry
+    migration_reason: str = ""  # "" | "vst2_to_vst3_compat_guid" | "vst2_to_vst3_fourid" | "iplugincompatibility" | "custom_remap" | "name_match"
+    migrated_from_dll: str = ""
+    compat_redirected: bool = False
+
+
 class VstCatalog:
     """In-memory index of installed VST3 & VST2 plugins keyed by 32-hex FUID, VST2 fourid, and normalized name."""
 
@@ -126,6 +134,9 @@ class VstCatalog:
         self.by_guid: dict[str, VstCatalogEntry] = {}
         self.by_name: dict[str, VstCatalogEntry] = {}
         self.by_vst2_fourid: dict[int, VstCatalogEntry] = {}
+        self.by_vst3_compat_fourid: dict[int, VstCatalogEntry] = {}
+        self.vst2_by_guid: dict[str, VstCatalogEntry] = {}
+        self.compat_redirect_guids: set[str] = set()
         self.custom_remap: dict[str, str] = {}  # normalized source guid/name -> target guid/name
 
     @classmethod
@@ -214,9 +225,16 @@ class VstCatalog:
                     is_instrument=is_inst,
                     is_vst2=False,
                 )
-                if guid not in self.by_guid:
+                prev_guid = self.by_guid.get(guid)
+                # Installed VST3 always supersedes a VST2 compat alias or uncached XML entry for the same CID,
+                # while preserving first-loaded INI priority among installed VST3 entries.
+                if prev_guid is None or prev_guid.is_vst2 or prev_guid.fourid == 0:
                     self.by_guid[guid] = entry
-                    count += 1
+                    if prev_guid is None:
+                        count += 1
+                vst3_compat_fid = _extract_vst2_fourid_from_guid(guid)
+                if vst3_compat_fid is not None and vst3_compat_fid != 0 and vst3_compat_fid not in self.by_vst3_compat_fourid:
+                    self.by_vst3_compat_fourid[vst3_compat_fid] = entry
                 self._register_name_aliases(entry)
                 continue
 
@@ -241,10 +259,12 @@ class VstCatalog:
                 if fourid != 0 and fourid not in self.by_vst2_fourid:
                     self.by_vst2_fourid[fourid] = entry2
                     count += 1
+                if compat_guid not in self.vst2_by_guid:
+                    self.vst2_by_guid[compat_guid] = entry2
                 if compat_guid not in self.by_guid:
                     self.by_guid[compat_guid] = entry2
                 self._register_name_aliases(entry2)
-        # Pass 2: index IPluginCompatibility & moduleinfo.json redirects
+        # Pass 2: index IPluginCompatibility & moduleinfo.json redirects (VST3 upgrades VST2 compat entries)
         compat_pat = re.compile(
             r"^([0-9A-Fa-f]{32})=([0-9A-Fa-f]{32})\s*-\s*([^\s/]+)/(?:IPluginCompatibility|moduleinfo\.json)$"
         )
@@ -254,9 +274,18 @@ class VstCatalog:
                 continue
             old_guid = cm.group(1).upper()
             new_guid = cm.group(2).upper()
-            if old_guid not in self.by_guid and new_guid in self.by_guid:
-                self.by_guid[old_guid] = self.by_guid[new_guid]
-                count += 1
+            if new_guid in self.by_guid:
+                target_entry = self.by_guid[new_guid]
+                prev_old = self.by_guid.get(old_guid)
+                if prev_old is None or (prev_old.is_vst2 and not target_entry.is_vst2):
+                    self.by_guid[old_guid] = target_entry
+                    self.compat_redirect_guids.add(old_guid)
+                    if prev_old is None:
+                        count += 1
+                if not target_entry.is_vst2 and target_entry.fourid != 0:
+                    old_fid = _extract_vst2_fourid_from_guid(old_guid)
+                    if old_fid is not None and old_fid != 0 and old_fid not in self.by_vst3_compat_fourid:
+                        self.by_vst3_compat_fourid[old_fid] = target_entry
         return count
 
     def load_steinberg_vst3_xml(self, xml_path: Path) -> int:
@@ -305,6 +334,7 @@ class VstCatalog:
                         cuid = (cuid_el.text or "").strip().upper()
                         if len(cuid) == 32 and cuid not in self.by_guid:
                             self.by_guid[cuid] = entry
+                            self.compat_redirect_guids.add(cuid)
         return count
 
     def load_studio_inventory(self, inv_path: Path) -> int:
@@ -351,9 +381,16 @@ class VstCatalog:
             elif prev.is_vst2 and not entry.is_vst2 and entry.fourid != 0:
                 self.by_name[k] = entry
 
-    def resolve(self, guid: str, name: str, is_instrument_hint: bool = False) -> VstCatalogEntry:
+    def resolve_with_migration(
+        self,
+        guid: str,
+        name: str,
+        is_instrument_hint: bool = False,
+    ) -> PluginResolution:
+        """Resolve plugin metadata and report any VST2 -> VST3 or compatibility migration taken."""
         clean_guid = guid.strip().upper().replace("-", "")
         nk = _norm_name(name)
+        vst2_fid = _extract_vst2_fourid_from_guid(clean_guid)
 
         # 0. Optional user-provided custom remap override
         if self.custom_remap:
@@ -361,49 +398,97 @@ class VstCatalog:
             if remap_target:
                 rt_up = remap_target.strip().upper()
                 if rt_up in self.by_guid:
-                    return self.by_guid[rt_up]
+                    return PluginResolution(entry=self.by_guid[rt_up], migration_reason="custom_remap")
                 rt_nk = _norm_name(remap_target)
                 if rt_nk in self.by_name:
-                    return self.by_name[rt_nk]
+                    return PluginResolution(entry=self.by_name[rt_nk], migration_reason="custom_remap")
 
+        # 1. Exact GUID match (with automatic VST2 -> installed compatible VST3 upgrade)
         if len(clean_guid) == 32 and clean_guid in self.by_guid:
             hit = self.by_guid[clean_guid]
-            # If matched only via legacy Steinberg cache (fourid==0), prefer an installed REAPER entry
-            # for the same DLL/plugin name (e.g. Ample Sound v3 FUID -> installed v4 JUCE VST3)
+            if hit.is_vst2:
+                # Prefer installed VST3 with matching 4CC compat CID over legacy VST2 .dll to prevent REAPER modal warnings
+                vst3_alt = self.by_vst3_compat_fourid.get(hit.fourid)
+                if vst3_alt is not None and vst3_alt.is_instrument == hit.is_instrument:
+                    return PluginResolution(
+                        entry=vst3_alt,
+                        migration_reason="vst2_to_vst3_compat_guid",
+                        migrated_from_dll=hit.dll_name,
+                        compat_redirected=True,
+                    )
             if hit.fourid == 0:
                 for alias in (Path(hit.dll_name).stem, hit.display_name, name):
                     ak = _norm_name(alias)
                     cand = self.by_name.get(ak)
                     if cand is not None and cand.fourid != 0 and cand.is_instrument == hit.is_instrument:
-                        return cand
-            return hit
+                        return PluginResolution(
+                            entry=cand,
+                            migration_reason="vst3_version_upgrade",
+                            compat_redirected=(clean_guid in self.compat_redirect_guids),
+                        )
+            is_compat = clean_guid in self.compat_redirect_guids
+            vst2_shadow = self.vst2_by_guid.get(clean_guid) or (
+                self.by_vst2_fourid.get(vst2_fid) if vst2_fid is not None else None
+            )
+            if not hit.is_vst2 and vst2_shadow is not None and vst2_shadow.dll_name != hit.dll_name:
+                return PluginResolution(
+                    entry=hit,
+                    migration_reason="iplugincompatibility" if is_compat else "vst2_to_vst3_compat_guid",
+                    migrated_from_dll=vst2_shadow.dll_name,
+                    compat_redirected=True,
+                )
+            return PluginResolution(
+                entry=hit,
+                migration_reason="iplugincompatibility" if is_compat else "",
+                compat_redirected=is_compat,
+            )
 
-        # 1b. VST2-in-VST3 wrapper FUID ('565354' + 4B uniqueID + lowercased name) -> match installed REAPER VST2 .dll
-        vst2_fid = _extract_vst2_fourid_from_guid(clean_guid)
-        if vst2_fid is not None and vst2_fid in self.by_vst2_fourid:
-            return self.by_vst2_fourid[vst2_fid]
+        # 1b. VST2-in-VST3 wrapper FUID ('565354' + 4B uniqueID + lowercased name):
+        #     Prefer an installed VST3 sharing the same Steinberg VST2-compat 4CC (e.g. ABP.vst3 over Ample_Bass_P.dll)
+        #     so REAPER opens cleanly without a modal Project Load Warning; fall back to installed VST2 .dll otherwise.
+        if vst2_fid is not None:
+            vst3_compat = self.by_vst3_compat_fourid.get(vst2_fid)
+            if vst3_compat is not None:
+                vst2_orig = self.by_vst2_fourid.get(vst2_fid)
+                return PluginResolution(
+                    entry=vst3_compat,
+                    migration_reason="vst2_to_vst3_fourid",
+                    migrated_from_dll=vst2_orig.dll_name if vst2_orig is not None else "",
+                    compat_redirected=True,
+                )
+            if vst2_fid in self.by_vst2_fourid:
+                return PluginResolution(entry=self.by_vst2_fourid[vst2_fid])
 
+        # 2. Normalized name fallback (already prefers installed VST3 over VST2)
         if nk in self.by_name:
             hit = self.by_name[nk]
             if not hit.guid and len(clean_guid) == 32:
-                return VstCatalogEntry(
-                    dll_name=hit.dll_name,
-                    fourid=hit.fourid,
-                    guid=clean_guid,
-                    display_name=hit.display_name,
-                    is_instrument=hit.is_instrument or is_instrument_hint,
-                    is_vst2=hit.is_vst2,
+                return PluginResolution(
+                    entry=VstCatalogEntry(
+                        dll_name=hit.dll_name,
+                        fourid=hit.fourid,
+                        guid=clean_guid,
+                        display_name=hit.display_name,
+                        is_instrument=hit.is_instrument or is_instrument_hint,
+                        is_vst2=hit.is_vst2,
+                    ),
+                    migration_reason="name_match",
                 )
-            return hit
+            return PluginResolution(entry=hit, migration_reason="name_match")
 
         safe_dll = f"{name}.vst3" if name else f"{clean_guid[:8]}.vst3"
-        return VstCatalogEntry(
-            dll_name=safe_dll,
-            fourid=0,
-            guid=clean_guid,
-            display_name=name or clean_guid[:12],
-            is_instrument=is_instrument_hint,
+        return PluginResolution(
+            entry=VstCatalogEntry(
+                dll_name=safe_dll,
+                fourid=0,
+                guid=clean_guid,
+                display_name=name or clean_guid[:12],
+                is_instrument=is_instrument_hint,
+            )
         )
+
+    def resolve(self, guid: str, name: str, is_instrument_hint: bool = False) -> VstCatalogEntry:
+        return self.resolve_with_migration(guid, name, is_instrument_hint=is_instrument_hint).entry
 
 
 def _norm_name(name: str) -> str:

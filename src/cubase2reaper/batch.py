@@ -42,6 +42,7 @@ def _convert_one_worker(task: dict[str, Any]) -> dict[str, Any]:
     write_reports = bool(task["write_reports"])
     include_vst_state = bool(task["include_vst_state"])
     relative_audio = bool(task.get("relative_audio", False))
+    trim_overlaps = bool(task.get("trim_overlaps", False))
     vst_ini = Path(task["vst_ini"]) if task.get("vst_ini") else None
     plugin_map = Path(task["plugin_map"]) if task.get("plugin_map") else None
 
@@ -60,7 +61,7 @@ def _convert_one_worker(task: dict[str, Any]) -> dict[str, Any]:
         cat = VstCatalog.load_default(vst_ini=vst_ini, plugin_map=plugin_map)
         proj = parse_cpr(cpr_path)
         if dry_run:
-            _ = emit_rpp(proj, catalog=cat, include_vst_state=include_vst_state)
+            _ = emit_rpp(proj, catalog=cat, include_vst_state=include_vst_state, trim_overlaps=trim_overlaps)
         else:
             write_rpp(
                 proj,
@@ -68,6 +69,7 @@ def _convert_one_worker(task: dict[str, Any]) -> dict[str, Any]:
                 catalog=cat,
                 include_vst_state=include_vst_state,
                 relative_audio=relative_audio,
+                trim_overlaps=trim_overlaps,
             )
             if write_reports:
                 write_conversion_reports(proj, out_rpp, catalog=cat)
@@ -126,6 +128,7 @@ def batch_convert(
     vst_cache: Path | None = DEFAULT_REAPER_VST_INI,
     plugin_map: Path | None = None,
     relative_audio: bool = False,
+    trim_overlaps: bool = False,
     dry_run: bool = False,
     summary_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -154,6 +157,7 @@ def batch_convert(
                 "write_reports": write_reports,
                 "include_vst_state": include_vst_state,
                 "relative_audio": relative_audio,
+                "trim_overlaps": trim_overlaps,
                 "vst_ini": str(vst_cache) if vst_cache else None,
                 "plugin_map": str(plugin_map) if plugin_map else None,
             }

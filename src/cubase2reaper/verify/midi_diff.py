@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,11 @@ class MidiDiffReport:
     tempo_match: bool
     time_sig_match: bool
     sample_diffs: list[dict[str, Any]]
+    tempo_equivalent: bool = True
+    tempo_max_abs_ms: float | None = None
+    release_velocity_mismatches: int = 0
+    reference_kind: str = "unknown"
+    reference_reliable: bool | None = None
 
 
 def _rescale(tick: int, src_ppq: int, dst_ppq: int) -> int:
@@ -46,11 +52,70 @@ def _rescale(tick: int, src_ppq: int, dst_ppq: int) -> int:
     return round(tick * dst_ppq / src_ppq)
 
 
-def canonicalize_midi(path: str | Path, target_ppq: int = 480) -> CanonicalMidi:
-    """Load a Standard MIDI File and normalize events to a deterministic form."""
-    midi_path = Path(path)
+def _load_midi(src: str | Path | mido.MidiFile) -> mido.MidiFile:
+    if isinstance(src, mido.MidiFile):
+        return src
+    midi_path = Path(src)
     assert midi_path.is_file(), f"MIDI file not found: {midi_path}"
-    mid = mido.MidiFile(str(midi_path))
+    return mido.MidiFile(str(midi_path))
+
+
+def measure_smf_tempo_timeline_error(
+    ref_src: str | Path | mido.MidiFile,
+    cand_src: str | Path | mido.MidiFile,
+) -> float | None:
+    """Analytically compute max absolute timeline drift (ms) between two SMF tempo maps over their shared QN span."""
+    ref_mid = _load_midi(ref_src)
+    cand_mid = _load_midi(cand_src)
+    if ref_mid.type == 2 or cand_mid.type == 2 or ref_mid.ticks_per_beat <= 0 or cand_mid.ticks_per_beat <= 0:
+        return None
+
+    def _extract_changes(mid: mido.MidiFile) -> tuple[dict[float, float], float] | None:
+        tempos: dict[int, int] = {}
+        end_qn = 0.0
+        for track in mid.tracks:
+            tick = 0
+            for msg in track:
+                tick += msg.time
+                if msg.type == "set_tempo":
+                    if msg.tempo <= 0:
+                        return None
+                    tempos[tick] = int(msg.tempo)
+            end_qn = max(end_qn, tick / mid.ticks_per_beat)
+        tempos.setdefault(0, 500_000)
+        return {t / mid.ticks_per_beat: us / 1e6 for t, us in tempos.items()}, end_qn
+
+    r_res = _extract_changes(ref_mid)
+    c_res = _extract_changes(cand_mid)
+    if r_res is None or c_res is None:
+        return None
+    r_changes, r_end = r_res
+    c_changes, c_end = c_res
+    end_qn = max(r_end, c_end)
+    if end_qn <= 0.0:
+        return 0.0
+
+    boundaries = sorted(set(r_changes.keys()) | set(c_changes.keys()) | {end_qn})
+    r_sec = 0.0
+    c_sec = 0.0
+    r_per = r_changes.get(0.0, 0.5)
+    c_per = c_changes.get(0.0, 0.5)
+    peak_sec = 0.0
+    for lo, hi in zip(boundaries, boundaries[1:]):
+        if hi <= lo:
+            continue
+        r_per = r_changes.get(lo, r_per)
+        c_per = c_changes.get(lo, c_per)
+        dq = hi - lo
+        r_sec += dq * r_per
+        c_sec += dq * c_per
+        peak_sec = max(peak_sec, abs(r_sec - c_sec))
+    return round(peak_sec * 1000.0, 6)
+
+
+def canonicalize_midi(path: str | Path | mido.MidiFile, target_ppq: int = 480) -> CanonicalMidi:
+    """Load a Standard MIDI File and normalize events to a deterministic form."""
+    mid = _load_midi(path)
     src_ppq = mid.ticks_per_beat or 480
 
     tempo_events: list[dict[str, Any]] = []
@@ -93,6 +158,7 @@ def canonicalize_midi(path: str | Path, target_ppq: int = 480) -> CanonicalMidi:
                             "start": start_t,
                             "duration": max(0, norm_tick - start_t),
                             "velocity": vel,
+                            "release_velocity": int(msg.velocity) if msg.type == "note_off" else 0,
                         }
                     )
             elif msg.type == "control_change":
@@ -132,6 +198,7 @@ def canonicalize_midi(path: str | Path, target_ppq: int = 480) -> CanonicalMidi:
                         "start": start_t,
                         "duration": max(0, end_tick - start_t),
                         "velocity": vel,
+                        "release_velocity": 0,
                     }
                 )
 
@@ -154,11 +221,22 @@ def canonicalize_midi(path: str | Path, target_ppq: int = 480) -> CanonicalMidi:
     pitch_bends.sort(key=lambda e: (e["tick"], e["channel"], e["pitch"]))
     program_changes.sort(key=lambda e: (e["tick"], e["channel"], e["program"]))
 
+    # Keep canonical SHA-256 payload keys compatible with SMFs using note_on vel=0 (release_velocity audited separately)
+    hash_notes = [
+        {
+            "channel": n["channel"],
+            "note": n["note"],
+            "start": n["start"],
+            "duration": n["duration"],
+            "velocity": n["velocity"],
+        }
+        for n in notes
+    ]
     payload = {
         "ticks_per_beat": target_ppq,
         "tempo_events": tempo_events,
         "time_sig_events": time_sig_events,
-        "notes": notes,
+        "notes": hash_notes,
         "control_changes": control_changes,
         "pitch_bends": pitch_bends,
         "program_changes": program_changes,
@@ -180,12 +258,14 @@ def canonicalize_midi(path: str | Path, target_ppq: int = 480) -> CanonicalMidi:
 
 
 def compare_midi(
-    ref_path: str | Path,
-    cand_path: str | Path,
+    ref_path: str | Path | mido.MidiFile,
+    cand_path: str | Path | mido.MidiFile,
     target_ppq: int = 480,
     tick_tolerance: int = 1,
+    reference_kind: str = "unknown",
+    tempo_tol_ms: float = 2.0,
 ) -> MidiDiffReport:
-    """Compare two MIDI files by canonical SHA-256 and per-note alignment."""
+    """Compare two MIDI files by canonical SHA-256, per-note alignment, and tempo timeline equivalence."""
     ref = canonicalize_midi(ref_path, target_ppq=target_ppq)
     cand = canonicalize_midi(cand_path, target_ppq=target_ppq)
 
@@ -197,12 +277,15 @@ def compare_midi(
             for r, c in zip(ref.tempo_events, cand.tempo_events)
         )
     )
+    tempo_max_abs_ms = measure_smf_tempo_timeline_error(ref_path, cand_path)
+    tempo_equivalent = tempo_match or (tempo_max_abs_ms is not None and tempo_max_abs_ms <= tempo_tol_ms)
     time_sig_match = ref.time_sig_events == cand.time_sig_events
 
     max_start_delta = 0
     max_dur_delta = 0
     matched = 0
     mismatched = 0
+    release_velocity_mismatches = 0
     sample_diffs: list[dict[str, Any]] = []
 
     # Group notes by (channel, note, velocity) before aligning by start so ±1 tick jitter
@@ -226,6 +309,8 @@ def compare_midi(
             d_dur = abs(rn["duration"] - cn["duration"])
             max_start_delta = max(max_start_delta, d_start)
             max_dur_delta = max(max_dur_delta, d_dur)
+            if rn.get("release_velocity", 0) != cn.get("release_velocity", 0):
+                release_velocity_mismatches += 1
             if d_start <= tick_tolerance and d_end <= tick_tolerance:
                 matched += 1
             else:
@@ -269,11 +354,17 @@ def compare_midi(
     pb_match = _events_match(ref.pitch_bends, cand.pitch_bends, ("channel",), "pitch")
     pc_match = _events_match(ref.program_changes, cand.program_changes, ("channel",), "program")
 
+    reference_reliable: bool | None = (
+        True
+        if reference_kind == "cubase_same_version"
+        else (False if reference_kind in ("vendor_demo", "historical") else None)
+    )
+
     if exact:
         status = "PASS"
     elif (
         mismatched == 0
-        and tempo_match
+        and (tempo_match or tempo_equivalent)
         and time_sig_match
         and cc_match
         and pb_match
@@ -311,6 +402,11 @@ def compare_midi(
         tempo_match=tempo_match,
         time_sig_match=time_sig_match,
         sample_diffs=sample_diffs,
+        tempo_equivalent=tempo_equivalent,
+        tempo_max_abs_ms=tempo_max_abs_ms,
+        release_velocity_mismatches=release_velocity_mismatches,
+        reference_kind=reference_kind,
+        reference_reliable=reference_reliable,
     )
 
 

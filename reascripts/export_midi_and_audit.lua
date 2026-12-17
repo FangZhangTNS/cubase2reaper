@@ -13,6 +13,32 @@ local function json_escape(s)
   return '"' .. s .. '"'
 end
 
+local B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function base64_encode(data)
+  if not data or #data == 0 then return "" end
+  local out = {}
+  local len = #data
+  for i = 1, len, 3 do
+    local b1 = string.byte(data, i) or 0
+    local b2 = string.byte(data, i + 1)
+    local b3 = string.byte(data, i + 2)
+    local n = (b1 << 16) | ((b2 or 0) << 8) | (b3 or 0)
+    out[#out + 1] = string.sub(B64_ALPHA, ((n >> 18) & 0x3F) + 1, ((n >> 18) & 0x3F) + 1)
+    out[#out + 1] = string.sub(B64_ALPHA, ((n >> 12) & 0x3F) + 1, ((n >> 12) & 0x3F) + 1)
+    if b2 then
+      out[#out + 1] = string.sub(B64_ALPHA, ((n >> 6) & 0x3F) + 1, ((n >> 6) & 0x3F) + 1)
+    else
+      out[#out + 1] = "="
+    end
+    if b3 then
+      out[#out + 1] = string.sub(B64_ALPHA, (n & 0x3F) + 1, (n & 0x3F) + 1)
+    else
+      out[#out + 1] = "="
+    end
+  end
+  return table.concat(out)
+end
+
 local function write_vlq(n)
   if n < 0 then n = 0 end
   local bytes = { n & 0x7F }
@@ -35,7 +61,8 @@ end
 local function build_smf_track(events)
   table.sort(events, function(a, b)
     if a.tick ~= b.tick then return a.tick < b.tick end
-    return (a.order or 0) < (b.order or 0)
+    if (a.order or 0) ~= (b.order or 0) then return (a.order or 0) < (b.order or 0) end
+    return (a.seq or 0) < (b.seq or 0)
   end)
   local parts = {}
   local last_tick = 0
@@ -135,35 +162,58 @@ local function export_midi_headless(out_mid_path, ppq)
 
     local n_items = reaper.CountTrackMediaItems(tr)
     local has_midi = false
+    local seq_counter = 0
     for ii = 0, n_items - 1 do
       local item = reaper.GetTrackMediaItem(tr, ii)
       local item_muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE")
       local take = (item_muted == 0) and reaper.GetActiveTake(item) or nil
       if take and reaper.TakeIsMIDI(take) then
-        local _, note_cnt, cc_cnt, _ = reaper.MIDI_CountEvts(take)
-        for ni = 0, note_cnt - 1 do
-          local ok, _, muted, start_ppq, end_ppq, chan, pitch, vel = reaper.MIDI_GetNote(take, ni)
-          if ok and not muted then
-            has_midi = true
-            local s_qn = reaper.MIDI_GetProjQNFromPPQPos(take, start_ppq)
-            local e_qn = reaper.MIDI_GetProjQNFromPPQPos(take, end_ppq)
-            local s_tick = math.floor(s_qn * ppq + 0.5)
-            local e_tick = math.max(s_tick + 1, math.floor(e_qn * ppq + 0.5))
-            evs[#evs + 1] = { tick = s_tick, order = 2, data = string.char(0x90 | (chan & 0x0F), pitch & 0x7F, vel & 0x7F) }
-            evs[#evs + 1] = { tick = e_tick, order = 1, data = string.char(0x80 | (chan & 0x0F), pitch & 0x7F, 0) }
+        local ok_raw, raw_buf = reaper.MIDI_GetAllEvts(take, "")
+        if ok_raw and raw_buf and #raw_buf >= 9 then
+          local pos = 1
+          local ppq_pos = 0
+          local parsed_evs = {}
+          while pos + 8 <= #raw_buf do
+            local offset, flags, msg, next_pos = string.unpack("<i4Bs4", raw_buf, pos)
+            ppq_pos = ppq_pos + offset
+            pos = next_pos
+            parsed_evs[#parsed_evs + 1] = { ppq = ppq_pos, flags = flags, msg = msg }
           end
-        end
-        for ci = 0, cc_cnt - 1 do
-          local ok, _, muted, ppqpos, chanmsg, chan, msg2, msg3 = reaper.MIDI_GetCC(take, ci)
-          if ok and not muted then
-            has_midi = true
-            local qn = reaper.MIDI_GetProjQNFromPPQPos(take, ppqpos)
-            local tick = math.floor(qn * ppq + 0.5)
-            local status = (chanmsg & 0xF0) | (chan & 0x0F)
-            if chanmsg == 0xC0 or chanmsg == 0xD0 then
-              evs[#evs + 1] = { tick = tick, order = 0, data = string.char(status, msg2 & 0x7F) }
-            else
-              evs[#evs + 1] = { tick = tick, order = 0, data = string.char(status, msg2 & 0x7F, msg3 & 0x7F) }
+          -- Drop single REAPER All-Notes-Off terminator at item end
+          if #parsed_evs > 0 and parsed_evs[#parsed_evs].msg == "\xB0\x7B\x00" then
+            table.remove(parsed_evs)
+          end
+          for _, pev in ipairs(parsed_evs) do
+            local muted = ((pev.flags & 2) ~= 0)
+            local m = pev.msg
+            if not muted and #m >= 2 then
+              local b0 = string.byte(m, 1)
+              local kind = b0 & 0xF0
+              local qn = reaper.MIDI_GetProjQNFromPPQPos(take, pev.ppq)
+              local tick = math.floor(qn * ppq + 0.5)
+              seq_counter = seq_counter + 1
+              if kind == 0x90 and #m >= 3 then
+                local vel = string.byte(m, 3)
+                local ord = (vel > 0) and 2 or 1
+                has_midi = true
+                evs[#evs + 1] = { tick = tick, order = ord, seq = seq_counter, data = string.sub(m, 1, 3) }
+              elseif kind == 0x80 and #m >= 3 then
+                has_midi = true
+                evs[#evs + 1] = { tick = tick, order = 1, seq = seq_counter, data = string.sub(m, 1, 3) }
+              elseif kind == 0xB0 or kind == 0xE0 or kind == 0xA0 then
+                if #m >= 3 then
+                  has_midi = true
+                  evs[#evs + 1] = { tick = tick, order = 0, seq = seq_counter, data = string.sub(m, 1, 3) }
+                end
+              elseif kind == 0xC0 or kind == 0xD0 then
+                has_midi = true
+                evs[#evs + 1] = { tick = tick, order = 0, seq = seq_counter, data = string.sub(m, 1, 2) }
+              elseif b0 == 0xF0 and #m >= 2 then
+                has_midi = true
+                local body = string.sub(m, 2)
+                if string.byte(body, #body) ~= 0xF7 then body = body .. "\xF7" end
+                evs[#evs + 1] = { tick = tick, order = 0, seq = seq_counter, data = "\xF0" .. write_vlq(#body) .. body }
+              end
             end
           end
         end
@@ -204,15 +254,24 @@ local function run_single_project(out_json, out_mid, do_render, save_staged, pre
     local n_items = reaper.CountTrackMediaItems(tr)
     total_items = total_items + n_items
     local tr_notes = 0
+    local midi_takes = {}
     for ii = 0, n_items - 1 do
       local item = reaper.GetTrackMediaItem(tr, ii)
+      local item_muted = reaper.GetMediaItemInfo_Value(item, "B_MUTE") ~= 0
       local take = reaper.GetActiveTake(item)
       if take and reaper.TakeIsMIDI(take) then
-        local _, nc, _, _ = reaper.MIDI_CountEvts(take)
+        local _, nc, cc_c, syx_c = reaper.MIDI_CountEvts(take)
         tr_notes = tr_notes + nc
+        local ok_raw, raw_buf = reaper.MIDI_GetAllEvts(take, "")
+        local raw_b64 = (ok_raw and raw_buf) and base64_encode(raw_buf) or ""
+        midi_takes[#midi_takes + 1] = string.format(
+          '{"item_index":%d,"muted":%s,"note_count":%d,"cc_count":%d,"sysex_count":%d,"raw_events_b64":%s}',
+          ii, item_muted and "true" or "false", math.floor(nc), math.floor(cc_c), math.floor(syx_c), json_escape(raw_b64)
+        )
       end
     end
     total_notes = total_notes + tr_notes
+    local _, expr_ext = reaper.GetSetMediaTrackInfo_String(tr, "P_EXT:RF_EXPRESSION_V1", "", false)
 
     local fx_cnt = reaper.TrackFX_GetCount(tr)
     local fxs = {}
@@ -257,11 +316,12 @@ local function run_single_project(out_json, out_mid, do_render, save_staged, pre
     end
 
     tracks_json[#tracks_json + 1] = string.format(
-      '{"index":%d,"name":%s,"volume":%.6f,"pan":%.6f,"mute":%s,"folder_depth":%d,"nchan":%d,"mainsend":%s,"phase_invert":%s,"panmode":%d,"item_count":%d,"midi_note_count":%d,"fx":[%s],"fx_details":[%s],"receives":[%s],"envelopes":[%s]}',
+      '{"index":%d,"name":%s,"volume":%.6f,"pan":%.6f,"mute":%s,"folder_depth":%d,"nchan":%d,"mainsend":%s,"phase_invert":%s,"panmode":%d,"item_count":%d,"midi_note_count":%d,"expression_ext":%s,"midi_takes":[%s],"fx":[%s],"fx_details":[%s],"receives":[%s],"envelopes":[%s]}',
       ti, json_escape(name), vol, pan, (mute ~= 0) and "true" or "false",
       math.floor(folder_depth), math.floor(nchan), (mainsend ~= 0) and "true" or "false",
       (phase_inv ~= 0) and "true" or "false", math.floor(panmode),
-      n_items, tr_notes, table.concat(fxs, ","), table.concat(fx_details, ","),
+      n_items, tr_notes, json_escape(expr_ext or ""), table.concat(midi_takes, ","),
+      table.concat(fxs, ","), table.concat(fx_details, ","),
       table.concat(recvs, ","), table.concat(envs, ",")
     )
   end

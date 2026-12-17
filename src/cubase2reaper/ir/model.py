@@ -35,6 +35,7 @@ class MidiNote:
     velocity: int
     release_velocity: int = 64
     muted: bool = False
+    event_order: int = -1
 
 
 @dataclass(slots=True)
@@ -44,6 +45,7 @@ class MidiCC:
     controller: int
     value: int
     muted: bool = False
+    event_order: int = -1
 
 
 @dataclass(slots=True)
@@ -52,6 +54,7 @@ class MidiPitchBend:
     channel: int
     value: int  # -8192..8191
     muted: bool = False
+    event_order: int = -1
 
 
 @dataclass(slots=True)
@@ -60,6 +63,7 @@ class MidiProgramChange:
     channel: int
     program: int
     muted: bool = False
+    event_order: int = -1
 
 
 @dataclass(slots=True)
@@ -69,6 +73,7 @@ class MidiAftertouch:
     value: int  # 0..127 pressure
     pitch: int | None = None  # None = Channel Pressure (0xD0), 0..127 = Poly Aftertouch (0xA0)
     muted: bool = False
+    event_order: int = -1
 
 
 @dataclass(slots=True)
@@ -76,6 +81,62 @@ class MidiSysEx:
     tick: float
     data: bytes  # Raw SysEx bytes (excluding or including F0/F7)
     muted: bool = False
+    event_order: int = -1
+
+
+@dataclass(slots=True)
+class ExpressionOutputAction:
+    status: int  # 144 (Note On KS), 176 (CC), 192 (Program Change)
+    data1: int
+    data2: int = 0
+
+
+@dataclass(slots=True)
+class ExpressionVisual:
+    group: int = 0  # 0..3
+    articulation_type: int = 1  # 0 = Attribute (per-note), 1 = Direction (sustained)
+    text: str = ""
+    description: str = ""
+    symbol: int = 0
+    display_type: int = 1
+
+
+@dataclass(slots=True)
+class ExpressionSlot:
+    name: str
+    channel: int = -1  # -1 = inherit note channel, 0..15 = force output MIDI channel
+    messages: list[ExpressionOutputAction] = field(default_factory=list)
+    groups: int = 1  # 4-bit bitmask of active groups (1..15)
+    visuals: list[ExpressionVisual] = field(default_factory=list)
+    advance: int = 0  # Optional lookahead ticks (reaper-frontend v2 field)
+    color: int = 0
+    remote_status: int = 144
+    remote_data1: int = -1
+    transpose: int = 0
+    velocity_factor: float = 1.0
+    length_factor: float = 1.0
+    min_pitch: int = 0
+    max_pitch: int = 127
+    min_velocity: int = 0
+    max_velocity: int = 127
+
+
+@dataclass(slots=True)
+class ExpressionMap:
+    name: str
+    slots: list[ExpressionSlot] = field(default_factory=list)
+    source_path: str = ""
+    version: int = 2
+
+
+@dataclass(slots=True)
+class ArticulationAssignment:
+    kind: str  # "direction" | "attribute"
+    tick: float  # Absolute project tick (480 PPQ)
+    slot_index: int
+    group_mask: int = 1
+    note_index: int | None = None  # Non-None for per-note "attribute" assignments
+    name: str = ""
 
 
 @dataclass(slots=True)
@@ -90,6 +151,7 @@ class MidiPart:
     program_changes: list[MidiProgramChange] = field(default_factory=list)
     aftertouches: list[MidiAftertouch] = field(default_factory=list)
     sysex_events: list[MidiSysEx] = field(default_factory=list)
+    articulations: list[ArticulationAssignment] = field(default_factory=list)
     muted: bool = False
 
 
@@ -191,6 +253,8 @@ class Track:
     plugin_chain: list[PluginInstance] = field(default_factory=list)
     sends: list[SendRoute] = field(default_factory=list)
     automations: list[AutomationLane] = field(default_factory=list)
+    expression_map_name: str = ""
+    expression_map: ExpressionMap | None = None
 
 
 @dataclass(slots=True)
@@ -204,6 +268,7 @@ class ProjectIR:
     time_sigs: list[TimeSigPoint] = field(default_factory=list)
     markers: list[Marker] = field(default_factory=list)
     tracks: list[Track] = field(default_factory=list)
+    expression_maps: list[ExpressionMap] = field(default_factory=list)
     master_volume_db: float = 0.0
     master_mute: bool = False
     master_plugins: list[PluginInstance] = field(default_factory=list)

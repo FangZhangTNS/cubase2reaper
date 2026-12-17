@@ -10,6 +10,7 @@ from pathlib import Path
 
 import mido
 
+from cubase2reaper.cpr.expression_map import encode_rf_expression_ext
 from cubase2reaper.ir.model import (
     AudioEvent,
     AutomationLane,
@@ -18,7 +19,7 @@ from cubase2reaper.ir.model import (
     ProjectIR,
     Track,
 )
-from cubase2reaper.rpp.vst_catalog import VstCatalog
+from cubase2reaper.rpp.vst_catalog import VstCatalog, _extract_vst2_fourid_from_guid
 
 REAPER_MIDI_PPQ = 960
 REAPER_VST3_MAGIC = b":\xfbA+\xee^\xed\xfe"
@@ -136,23 +137,56 @@ def encode_reaper_vst2_chunks(
     return bytes(header), opaque, footer
 
 
-def _adapt_vst3_component_state(comp_state: bytes, src_guid: str, target_guid: str) -> bytes:
-    """Adapt legacy VST2-wrapped ('VstW') component state when migrating to a native JUCE VST3 ('ABCDEF019182FAEB...')."""
-    if (
-        comp_state.startswith(b"VstW")
-        and target_guid.upper().startswith("ABCDEF019182FAEB")
-        and src_guid.upper() != target_guid.upper()
-    ):
+def adapt_vst3_component_state(
+    comp_state: bytes,
+    src_guid: str,
+    target_guid: str,
+    *,
+    compat_redirected: bool = False,
+) -> tuple[bytes, str]:
+    """Adapt or guard plugin component state when migrating across GUIDs/formats into a target VST3.
+
+    Returns `(adapted_bytes, state_mode)` where `state_mode` documents how the state was handled.
+    Never injects incompatible raw VST2 (`VstW`) blobs into unrelated VST3 plugins.
+    """
+    if not comp_state:
+        return b"", "empty"
+    src_up = src_guid.strip().upper()
+    tgt_up = target_guid.strip().upper()
+
+    if not comp_state.startswith(b"VstW"):
+        return comp_state, ("native" if src_up == tgt_up else "native_redirected")
+
+    # VstW wrapper state targeting a JUCE native VST3 ('ABCDEF019182FAEB...')
+    if tgt_up.startswith("ABCDEF019182FAEB") and src_up != tgt_up:
         vc_idx = comp_state.find(b"VC2!")
         if vc_idx >= 0 and vc_idx + 8 <= len(comp_state):
             xml_len = struct.unpack_from("<I", comp_state, vc_idx + 4)[0]
             end_pos = vc_idx + 8 + xml_len
             if 0 < xml_len and end_pos <= len(comp_state):
-                # Preserve trailing NUL if present in JUCE VC2! XML payload
                 if end_pos < len(comp_state) and comp_state[end_pos] == 0:
                     end_pos += 1
-                return comp_state[vc_idx:end_pos]
-    return comp_state
+                return comp_state[vc_idx:end_pos], "juce_vc2_adapted"
+        return b"", "incompatible_vst2_state_dropped"
+
+    # Identical GUID or matching Steinberg VST2-compat 4CC ('565354<4CC>...') or IPluginCompatibility redirect
+    if src_up == tgt_up:
+        return comp_state, "vst2_wrapper_native"
+    src_fid = _extract_vst2_fourid_from_guid(src_up)
+    tgt_fid = _extract_vst2_fourid_from_guid(tgt_up)
+    if src_fid is not None and tgt_fid is not None and src_fid == tgt_fid:
+        return comp_state, "vst2_wrapper_compat"
+    if compat_redirected:
+        return comp_state, "iplugincompatibility_compat"
+
+    # Cross-format / unrelated target VST3: drop incompatible VstW state cleanly to avoid host load warnings
+    return b"", "incompatible_vst2_state_dropped"
+
+
+def _adapt_vst3_component_state(comp_state: bytes, src_guid: str, target_guid: str) -> bytes:
+    """Backward-compatible wrapper returning only the adapted component state bytes."""
+    adapted, _ = adapt_vst3_component_state(comp_state, src_guid, target_guid)
+    return adapted
 
 
 def _emit_vst_parmenv(
@@ -190,7 +224,8 @@ def _emit_vst3_plugin(
     parmenvs: list[AutomationLane] | None = None,
     track_num_channels: int = 2,
 ) -> list[str]:
-    entry = catalog.resolve(plug.guid, plug.name, is_instrument_hint=plug.is_instrument)
+    res = catalog.resolve_with_migration(plug.guid, plug.name, is_instrument_hint=plug.is_instrument)
+    entry = res.entry
     fxid = "{" + str(uuid.uuid4()).upper() + "}"
     bypass_flag = 1 if plug.bypass else 0
 
@@ -220,8 +255,13 @@ def _emit_vst3_plugin(
         lines.extend(_b64_lines(ftr, indent + "  "))
     else:
         if include_state and plug.component_state:
-            comp = _adapt_vst3_component_state(plug.component_state, plug.guid, entry.guid)
-            ctrl = plug.controller_state
+            comp, state_mode = adapt_vst3_component_state(
+                plug.component_state,
+                plug.guid,
+                entry.guid,
+                compat_redirected=res.compat_redirected,
+            )
+            ctrl = plug.controller_state if state_mode != "incompatible_vst2_state_dropped" else b""
         else:
             comp = b""
             ctrl = b""
@@ -449,8 +489,13 @@ def _emit_aux_automation(project: ProjectIR, lane: AutomationLane) -> list[str]:
     return lines
 
 
-def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
-    """Emit a REAPER <ITEM> with inline <SOURCE MIDI> at 960 PPQ."""
+def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = False) -> list[str]:
+    """Emit a REAPER <ITEM> with inline <SOURCE MIDI> at 960 PPQ.
+
+    By default (`trim_overlaps=False`), preserves raw lossless MIDI events:
+    overlapping same-pitch notes, exact original durations, release velocities,
+    and original Cubase event ordering are emitted untouched.
+    """
     min_ev_tick = part.start_tick
     max_ev_tick = part.start_tick + part.length_ticks
     for n in part.notes:
@@ -469,6 +514,14 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
         if not pc.muted:
             min_ev_tick = min(min_ev_tick, max(0.0, pc.tick))
             max_ev_tick = max(max_ev_tick, max(0.0, pc.tick))
+    for at in part.aftertouches:
+        if not at.muted:
+            min_ev_tick = min(min_ev_tick, max(0.0, at.tick))
+            max_ev_tick = max(max_ev_tick, max(0.0, at.tick))
+    for sx in part.sysex_events:
+        if not sx.muted and sx.data:
+            min_ev_tick = min(min_ev_tick, max(0.0, sx.tick))
+            max_ev_tick = max(max_ev_tick, max(0.0, sx.tick))
 
     item_start_tick = max(0.0, min_ev_tick)
     item_end_tick = max(item_start_tick + 1.0, max_ev_tick)
@@ -477,36 +530,57 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
     len_sec = max(0.01, end_sec - pos_sec)
 
     scale = REAPER_MIDI_PPQ / project.ppq
-    events: list[tuple[int, int, str]] = []
+    # Tuple: (tick_rel, type_order, seq_idx, hex_msg)
+    events: list[tuple[int, int, int, str]] = []
+    next_seq = 0
 
-    # Trim overlapping same-(channel, pitch) notes so REAPER MIDI playback & SMF export match Cubase FIFO
-    raw_notes: list[tuple[int, int, int, int, int, int]] = []
+    raw_notes: list[tuple[int, int, int, int, int, int, int]] = []
     for n in part.notes:
         if n.muted or n.velocity <= 0:
             continue
         s_rel = max(0, round((n.start_tick - item_start_tick) * scale))
         e_rel = max(s_rel, round((n.start_tick + n.duration_ticks - item_start_tick) * scale))
-        raw_notes.append((s_rel, e_rel, n.channel & 0x0F, n.pitch & 0x7F, n.velocity & 0x7F, n.release_velocity & 0x7F))
-    raw_notes.sort(key=lambda x: (x[2], x[3], x[0], x[1]))
-    for idx, (s_rel, e_rel, ch, pitch, vel, rvel) in enumerate(raw_notes):
-        if idx + 1 < len(raw_notes):
-            ns, _, nch, npitch, _, _ = raw_notes[idx + 1]
-            if nch == ch and npitch == pitch and e_rel > ns:
-                e_rel = ns
-        # Avoid note_off (order=1) sorting before note_on (order=2) at identical tick (prevents stuck notes)
-        if e_rel <= s_rel:
-            if idx + 1 < len(raw_notes) and raw_notes[idx + 1][2] == ch and raw_notes[idx + 1][3] == pitch and raw_notes[idx + 1][0] == s_rel:
-                continue
-            e_rel = s_rel + 1
-        events.append((s_rel, 2, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
-        events.append((e_rel, 1, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
+        seq = n.event_order if n.event_order >= 0 else next_seq
+        next_seq += 1
+        raw_notes.append(
+            (s_rel, e_rel, n.channel & 0x0F, n.pitch & 0x7F, n.velocity & 0x7F, n.release_velocity & 0x7F, seq)
+        )
+
+    if trim_overlaps:
+        # Optional legacy overlap-trimming mode
+        raw_notes.sort(key=lambda x: (x[2], x[3], x[0], x[1], x[6]))
+        for idx, (s_rel, e_rel, ch, pitch, vel, rvel, seq) in enumerate(raw_notes):
+            if idx + 1 < len(raw_notes):
+                ns, _, nch, npitch, _, _, _ = raw_notes[idx + 1]
+                if nch == ch and npitch == pitch and e_rel > ns:
+                    e_rel = ns
+            if e_rel <= s_rel:
+                if (
+                    idx + 1 < len(raw_notes)
+                    and raw_notes[idx + 1][2] == ch
+                    and raw_notes[idx + 1][3] == pitch
+                    and raw_notes[idx + 1][0] == s_rel
+                ):
+                    continue
+                e_rel = s_rel + 1
+            events.append((s_rel, 2, seq, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
+            events.append((e_rel, 1, seq, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
+    else:
+        # Lossless raw event mode: preserve overlapping same-pitch notes, exact durations, release velocity & order
+        for s_rel, e_rel, ch, pitch, vel, rvel, seq in raw_notes:
+            if e_rel <= s_rel:
+                e_rel = s_rel + 1
+            events.append((s_rel, 2, seq, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
+            events.append((e_rel, 1, seq, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
 
     for cc in part.ccs:
         if cc.muted:
             continue
         t_rel = max(0, round((cc.tick - item_start_tick) * scale))
         ch = cc.channel & 0x0F
-        events.append((t_rel, 0, f"{0xB0 | ch:02x} {cc.controller & 0x7F:02x} {cc.value & 0x7F:02x}"))
+        seq = cc.event_order if cc.event_order >= 0 else next_seq
+        next_seq += 1
+        events.append((t_rel, 0, seq, f"{0xB0 | ch:02x} {cc.controller & 0x7F:02x} {cc.value & 0x7F:02x}"))
 
     for pb in part.pitch_bends:
         if pb.muted:
@@ -516,24 +590,30 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
         lsb = raw & 0x7F
         msb = (raw >> 7) & 0x7F
         ch = pb.channel & 0x0F
-        events.append((t_rel, 0, f"{0xE0 | ch:02x} {lsb:02x} {msb:02x}"))
+        seq = pb.event_order if pb.event_order >= 0 else next_seq
+        next_seq += 1
+        events.append((t_rel, 0, seq, f"{0xE0 | ch:02x} {lsb:02x} {msb:02x}"))
 
     for pc in part.program_changes:
         if pc.muted:
             continue
         t_rel = max(0, round((pc.tick - item_start_tick) * scale))
         ch = pc.channel & 0x0F
-        events.append((t_rel, 0, f"{0xC0 | ch:02x} {pc.program & 0x7F:02x}"))
+        seq = pc.event_order if pc.event_order >= 0 else next_seq
+        next_seq += 1
+        events.append((t_rel, 0, seq, f"{0xC0 | ch:02x} {pc.program & 0x7F:02x}"))
 
     for at in part.aftertouches:
         if at.muted:
             continue
         t_rel = max(0, round((at.tick - item_start_tick) * scale))
         ch = at.channel & 0x0F
+        seq = at.event_order if at.event_order >= 0 else next_seq
+        next_seq += 1
         if at.pitch is None:
-            events.append((t_rel, 0, f"{0xD0 | ch:02x} {at.value & 0x7F:02x} 00"))
+            events.append((t_rel, 0, seq, f"{0xD0 | ch:02x} {at.value & 0x7F:02x} 00"))
         else:
-            events.append((t_rel, 0, f"{0xA0 | ch:02x} {at.pitch & 0x7F:02x} {at.value & 0x7F:02x}"))
+            events.append((t_rel, 0, seq, f"{0xA0 | ch:02x} {at.pitch & 0x7F:02x} {at.value & 0x7F:02x}"))
 
     for sx in part.sysex_events:
         if sx.muted or not sx.data:
@@ -546,9 +626,11 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
             raw_sx = raw_sx[:-1]
         if raw_sx:
             b64_sx = base64.b64encode(raw_sx).decode("ascii")
-            events.append((t_rel, 0, f"__SYSEX__:{b64_sx}"))
+            seq = sx.event_order if sx.event_order >= 0 else next_seq
+            next_seq += 1
+            events.append((t_rel, 0, seq, f"__SYSEX__:{b64_sx}"))
 
-    events.sort(key=lambda x: (x[0], x[1]))
+    events.sort(key=lambda x: (x[0], x[1], x[2]))
 
     lines = [
         "    <ITEM",
@@ -565,7 +647,7 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
     ]
 
     last_t = 0
-    for tick_rel, _, hex_msg in events:
+    for tick_rel, _, _, hex_msg in events:
         dt = max(0, tick_rel - last_t)
         last_t = tick_rel
         if hex_msg.startswith("__SYSEX__:"):
@@ -638,6 +720,7 @@ def _emit_track(
     catalog: VstCatalog,
     include_vst_state: bool,
     audio_base_dir: Path | None = None,
+    trim_overlaps: bool = False,
 ) -> list[str]:
     vol_lin = _db_to_linear(tr.volume_db)
     pan = max(-1.0, min(1.0, tr.pan))
@@ -700,6 +783,18 @@ def _emit_track(
             ]
         )
 
+    # Emit reaper-frontend track-level Expression Map extension (P_EXT:RF_EXPRESSION_V1) when present
+    if tr.expression_map is not None and tr.expression_map.slots:
+        ext_b64 = encode_rf_expression_ext(tr.expression_map)
+        if ext_b64:
+            lines.extend(
+                [
+                    "    <EXT",
+                    f"      RF_EXPRESSION_V1 {ext_b64}",
+                    "    >",
+                ]
+            )
+
     # Emit track channel automation envelopes
     for lane in tr.automations:
         lines.extend(_emit_automation(project, lane))
@@ -720,7 +815,7 @@ def _emit_track(
         )
 
     for mp in tr.midi_parts:
-        lines.extend(_emit_midi_item(project, mp))
+        lines.extend(_emit_midi_item(project, mp, trim_overlaps=trim_overlaps))
     for ae in tr.audio_events:
         lines.extend(_emit_audio_item(project, ae, audio_base_dir=audio_base_dir))
     lines.append("  >")
@@ -732,6 +827,7 @@ def emit_rpp(
     catalog: VstCatalog | None = None,
     include_vst_state: bool = True,
     audio_base_dir: Path | None = None,
+    trim_overlaps: bool = False,
 ) -> str:
     """Serialize a ProjectIR into a UTF-8 REAPER .rpp project string."""
     cat = catalog if catalog is not None else VstCatalog.load_default()
@@ -871,6 +967,7 @@ def emit_rpp(
                 catalog=cat,
                 include_vst_state=include_vst_state,
                 audio_base_dir=audio_base_dir,
+                trim_overlaps=trim_overlaps,
             )
         )
 
@@ -884,6 +981,7 @@ def write_rpp(
     catalog: VstCatalog | None = None,
     include_vst_state: bool = True,
     relative_audio: bool = False,
+    trim_overlaps: bool = False,
 ) -> Path:
     dst = Path(out_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -893,6 +991,7 @@ def write_rpp(
             catalog=catalog,
             include_vst_state=include_vst_state,
             audio_base_dir=dst.parent if relative_audio else None,
+            trim_overlaps=trim_overlaps,
         ),
         encoding="utf-8",
     )
@@ -903,7 +1002,7 @@ def export_ir_to_midi(
     project: ProjectIR,
     out_mid: str | Path,
     track_index: int | None = None,
-    trim_overlaps: bool = True,
+    trim_overlaps: bool = False,
     shift_ticks: float = 0.0,
 ) -> Path:
     """Export ProjectIR MIDI tracks directly to Standard MIDI File (Type 1) for fast offline verification."""
@@ -939,8 +1038,9 @@ def export_ir_to_midi(
         safe_name = tr.name.encode("utf-8").decode("latin-1")
         mtrk.append(mido.MetaMessage("track_name", name=safe_name, time=0))
 
-        all_notes: list[tuple[int, int, int, int, int]] = []
-        raw_evs: list[tuple[int, int, mido.Message]] = []
+        all_notes: list[tuple[int, int, int, int, int, int, int]] = []
+        raw_evs: list[tuple[int, int, int, mido.Message]] = []
+        next_seq = 0
 
         for part in tr.midi_parts:
             if part.muted:
@@ -950,34 +1050,47 @@ def export_ir_to_midi(
                     continue
                 s = max(0, round(n.start_tick + shift_ticks))
                 e = max(s, round(n.start_tick + n.duration_ticks + shift_ticks))
-                all_notes.append((s, e, n.channel & 0x0F, n.pitch & 0x7F, n.velocity & 0x7F))
+                seq = n.event_order if n.event_order >= 0 else next_seq
+                next_seq += 1
+                all_notes.append(
+                    (s, e, n.channel & 0x0F, n.pitch & 0x7F, n.velocity & 0x7F, n.release_velocity & 0x7F, seq)
+                )
             for cc in part.ccs:
                 if cc.muted:
                     continue
+                seq = cc.event_order if cc.event_order >= 0 else next_seq
+                next_seq += 1
                 raw_evs.append(
                     (
                         max(0, round(cc.tick + shift_ticks)),
                         0,
+                        seq,
                         mido.Message("control_change", channel=cc.channel & 0x0F, control=cc.controller & 0x7F, value=cc.value & 0x7F, time=0),
                     )
                 )
             for pb in part.pitch_bends:
                 if pb.muted:
                     continue
+                seq = pb.event_order if pb.event_order >= 0 else next_seq
+                next_seq += 1
                 raw_evs.append(
                     (
                         max(0, round(pb.tick + shift_ticks)),
                         0,
+                        seq,
                         mido.Message("pitchwheel", channel=pb.channel & 0x0F, pitch=max(-8192, min(8191, pb.value)), time=0),
                     )
                 )
             for pc in part.program_changes:
                 if pc.muted:
                     continue
+                seq = pc.event_order if pc.event_order >= 0 else next_seq
+                next_seq += 1
                 raw_evs.append(
                     (
                         max(0, round(pc.tick + shift_ticks)),
                         0,
+                        seq,
                         mido.Message("program_change", channel=pc.channel & 0x0F, program=pc.program & 0x7F, time=0),
                     )
                 )
@@ -988,7 +1101,9 @@ def export_ir_to_midi(
                     msg = mido.Message("aftertouch", channel=at.channel & 0x0F, value=at.value & 0x7F, time=0)
                 else:
                     msg = mido.Message("polytouch", channel=at.channel & 0x0F, note=at.pitch & 0x7F, value=at.value & 0x7F, time=0)
-                raw_evs.append((max(0, round(at.tick + shift_ticks)), 0, msg))
+                seq = at.event_order if at.event_order >= 0 else next_seq
+                next_seq += 1
+                raw_evs.append((max(0, round(at.tick + shift_ticks)), 0, seq, msg))
             for sx in part.sysex_events:
                 if sx.muted or not sx.data:
                     continue
@@ -998,38 +1113,46 @@ def export_ir_to_midi(
                 if raw_sx.endswith(b"\xf7"):
                     raw_sx = raw_sx[:-1]
                 if raw_sx:
+                    seq = sx.event_order if sx.event_order >= 0 else next_seq
+                    next_seq += 1
                     raw_evs.append(
                         (
                             max(0, round(sx.tick + shift_ticks)),
                             0,
+                            seq,
                             mido.Message("sysex", data=list(raw_sx), time=0),
                         )
                     )
 
         if trim_overlaps:
-            all_notes.sort(key=lambda x: (x[2], x[3], x[0], x[1]))
-            trimmed: list[tuple[int, int, int, int, int]] = []
-            for idx, (s, e, ch, pitch, vel) in enumerate(all_notes):
+            all_notes.sort(key=lambda x: (x[2], x[3], x[0], x[1], x[6]))
+            trimmed: list[tuple[int, int, int, int, int, int, int]] = []
+            for idx, (s, e, ch, pitch, vel, rvel, seq) in enumerate(all_notes):
                 if idx + 1 < len(all_notes):
-                    ns, _, nch, npitch, _ = all_notes[idx + 1]
+                    ns, _, nch, npitch, _, _, _ = all_notes[idx + 1]
                     if nch == ch and npitch == pitch and e > ns:
                         e = ns
                 if e <= s:
-                    if idx + 1 < len(all_notes) and all_notes[idx + 1][2] == ch and all_notes[idx + 1][3] == pitch and all_notes[idx + 1][0] == s:
+                    if (
+                        idx + 1 < len(all_notes)
+                        and all_notes[idx + 1][2] == ch
+                        and all_notes[idx + 1][3] == pitch
+                        and all_notes[idx + 1][0] == s
+                    ):
                         continue
                     e = s + 1
-                trimmed.append((s, e, ch, pitch, vel))
+                trimmed.append((s, e, ch, pitch, vel, rvel, seq))
             all_notes = trimmed
 
-        for s, e, ch, pitch, vel in all_notes:
+        for s, e, ch, pitch, vel, rvel, seq in all_notes:
             if e <= s:
                 e = s + 1
-            raw_evs.append((s, 2, mido.Message("note_on", channel=ch, note=pitch, velocity=vel, time=0)))
-            raw_evs.append((e, 1, mido.Message("note_off", channel=ch, note=pitch, velocity=0, time=0)))
+            raw_evs.append((s, 2, seq, mido.Message("note_on", channel=ch, note=pitch, velocity=vel, time=0)))
+            raw_evs.append((e, 1, seq, mido.Message("note_off", channel=ch, note=pitch, velocity=rvel, time=0)))
 
-        raw_evs.sort(key=lambda x: (x[0], x[1]))
+        raw_evs.sort(key=lambda x: (x[0], x[1], x[2]))
         last_t = 0
-        for tick, _, msg in raw_evs:
+        for tick, _, _, msg in raw_evs:
             mtrk.append(msg.copy(time=tick - last_t))
             last_t = tick
         mid.tracks.append(mtrk)

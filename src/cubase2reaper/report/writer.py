@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from cubase2reaper.ir.model import PluginInstance, ProjectIR
+from cubase2reaper.rpp.emitter import adapt_vst3_component_state
 from cubase2reaper.rpp.vst_catalog import VstCatalog
 
 
@@ -17,9 +18,19 @@ def _summarize_plugins(plugins: list[PluginInstance], catalog: VstCatalog) -> li
     )
     out: list[dict[str, Any]] = []
     for p in ordered:
-        entry = catalog.resolve(p.guid, p.name, is_instrument_hint=p.is_instrument)
+        res = catalog.resolve_with_migration(p.guid, p.name, is_instrument_hint=p.is_instrument)
+        entry = res.entry
         matched_local = entry.fourid != 0
         redirected = matched_local and bool(p.guid) and entry.guid.upper() != p.guid.strip().upper()
+        if entry.is_vst2:
+            state_mode = "vst2_fxb" if p.component_state else "empty"
+        else:
+            _, state_mode = adapt_vst3_component_state(
+                p.component_state,
+                p.guid,
+                entry.guid,
+                compat_redirected=res.compat_redirected,
+            )
         out.append(
             {
                 "cubase_name": p.name,
@@ -29,6 +40,9 @@ def _summarize_plugins(plugins: list[PluginInstance], catalog: VstCatalog) -> li
                 "format": "VST2" if entry.is_vst2 else "VST3",
                 "matched_reaper_cache": matched_local,
                 "redirected": redirected,
+                "migration_reason": res.migration_reason,
+                "migrated_from_dll": res.migrated_from_dll,
+                "state_mode": state_mode,
                 "is_instrument": entry.is_instrument,
                 "bypass": p.bypass,
                 "component_state_bytes": len(p.component_state),
@@ -91,9 +105,22 @@ def build_conversion_report(
             "output_index": t.output_index,
             "automation_points": sum(len(a.points) for a in t.automations),
             "vst_param_lanes": sum(1 for a in t.automations if a.param_type == "vst_param"),
+            "expression_map": t.expression_map.name if t.expression_map else t.expression_map_name,
             "plugins": _summarize_plugins(t.plugin_chain, cat),
         }
         for i, t in enumerate(project.tracks)
+    ]
+    master_plugs_summary = _summarize_plugins(project.master_plugins, cat)
+    plugin_migrations = [
+        {
+            "plugin": p["cubase_name"],
+            "from": p["migrated_from_dll"] or p["guid"],
+            "to": p["dll"],
+            "reason": p["migration_reason"],
+            "state_mode": p["state_mode"],
+        }
+        for p in [*master_plugs_summary, *(pl for t in tracks_summary for pl in t["plugins"])]
+        if p["migration_reason"]
     ]
 
     return {
@@ -120,9 +147,14 @@ def build_conversion_report(
         "multi_out_tracks": multi_out_tracks,
         "vst_param_lanes": vst_param_lanes,
         "send_auto_lanes": send_auto_lanes,
+        "expression_maps": [
+            {"name": em.name, "slots": len(em.slots), "source": em.source_path}
+            for em in project.expression_maps
+        ],
+        "plugin_migrations": plugin_migrations,
         "master_volume_db": round(project.master_volume_db, 2),
         "master_mute": project.master_mute,
-        "master_plugins": _summarize_plugins(project.master_plugins, cat),
+        "master_plugins": master_plugs_summary,
         "missing_audio_files": sorted(set(missing_audio)),
         "warnings": project.warnings,
         "skipped_features": project.skipped_features,

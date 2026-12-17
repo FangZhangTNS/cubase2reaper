@@ -16,6 +16,10 @@ from cubase2reaper.cpr.container import (
     parse_sections,
     parse_version_section,
 )
+from cubase2reaper.cpr.expression_map import (
+    attach_expression_maps,
+    extract_expression_maps_from_cpr_bytes,
+)
 from cubase2reaper.ir.model import (
     AudioClipRef,
     AudioEvent,
@@ -456,29 +460,65 @@ def _decode_midi_part(
                     velocity=vel,
                     release_velocity=off_vel & 0x7F,
                     muted=is_muted,
+                    event_order=ei,
                 )
             )
         elif ev_type == 0xB0:
             if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
                 ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
-                ccs.append(MidiCC(tick=ev_tick, channel=ch, controller=d1 & 0x7F, value=d2 & 0x7F, muted=is_muted))
+                ccs.append(
+                    MidiCC(
+                        tick=ev_tick,
+                        channel=ch,
+                        controller=d1 & 0x7F,
+                        value=d2 & 0x7F,
+                        muted=is_muted,
+                        event_order=ei,
+                    )
+                )
         elif ev_type == 0xE0:
             if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
                 ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
                 pb_val = (((d2 & 0x7F) << 7) | (d1 & 0x7F)) - 8192
-                pbs.append(MidiPitchBend(tick=ev_tick, channel=ch, value=pb_val, muted=is_muted))
+                pbs.append(MidiPitchBend(tick=ev_tick, channel=ch, value=pb_val, muted=is_muted, event_order=ei))
         elif ev_type == 0xC0:
             if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
                 ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
-                pcs.append(MidiProgramChange(tick=ev_tick, channel=ch, program=d1 & 0x7F, muted=is_muted))
+                pcs.append(
+                    MidiProgramChange(
+                        tick=ev_tick,
+                        channel=ch,
+                        program=d1 & 0x7F,
+                        muted=is_muted,
+                        event_order=ei,
+                    )
+                )
         elif ev_type == 0xD0:
             if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
                 ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
-                ats.append(MidiAftertouch(tick=ev_tick, channel=ch, value=d1 & 0x7F, pitch=None, muted=is_muted))
+                ats.append(
+                    MidiAftertouch(
+                        tick=ev_tick,
+                        channel=ch,
+                        value=d1 & 0x7F,
+                        pitch=None,
+                        muted=is_muted,
+                        event_order=ei,
+                    )
+                )
         elif ev_type == 0xA0:
             if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
                 ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
-                ats.append(MidiAftertouch(tick=ev_tick, channel=ch, value=d2 & 0x7F, pitch=d1 & 0x7F, muted=is_muted))
+                ats.append(
+                    MidiAftertouch(
+                        tick=ev_tick,
+                        channel=ch,
+                        value=d2 & 0x7F,
+                        pitch=d1 & 0x7F,
+                        muted=is_muted,
+                        event_order=ei,
+                    )
+                )
         elif ev_type == 0xF0:
             # SysEx payload: u32_be len1 + u32_be len2 + <len2 raw SysEx bytes>
             if pos + 8 > len(b):
@@ -488,7 +528,7 @@ def _decode_midi_part(
             pos += 8 + sysex_len
             if raw_sx and math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
                 ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
-                sysexs.append(MidiSysEx(tick=ev_tick, data=raw_sx, muted=is_muted))
+                sysexs.append(MidiSysEx(tick=ev_tick, data=raw_sx, muted=is_muted, event_order=ei))
         else:
             warnings.append(f"MIDI part '{part_name}' stopped at unknown MIDI status 0x{status:02x} (event {ei})")
             break
@@ -2395,7 +2435,35 @@ def parse_cpr(path: str | Path) -> ProjectIR:
     if "PChordTrackParam" in cls_set:
         skipped.append("Chord Track / Scale Assistant metadata (Cubase-proprietary)")
 
-    return ProjectIR(
+    # Extract any embedded Cubase Expression Maps (<InstrumentMap> XML) and bind matching tracks
+    expression_maps = extract_expression_maps_from_cpr_bytes(data, source_path=str(cpr_path))
+    if expression_maps:
+        map_by_low = {em.name.strip().lower(): em for em in expression_maps if em.name}
+        # Scan MIDI / instrument track ARCH segments for embedded map name references
+        if top_tlist is not None:
+            midi_track_objs = [t for t in tracks if t.kind in ("midi", "instrument")]
+            map_name_bytes = [(em.name.encode("utf-8"), em) for em in expression_maps if len(em.name.strip()) >= 2]
+            for tr_node in top_tlist.walk():
+                if tr_node.cls not in ("MMidiTrackEvent", "MInstrumentTrackEvent"):
+                    continue
+                tseg = data[tr_node.start : tr_node.end]
+                tr_list = tr_node.find_first("MListNode")
+                tname = _read_first_cstr(data, tr_list).strip() if tr_list is not None else ""
+                matched_map = next((em for mb, em in map_name_bytes if mb in tseg), None)
+                if matched_map is not None and tname:
+                    for tr_ir in midi_track_objs:
+                        if tr_ir.name.strip() == tname and tr_ir.expression_map is None:
+                            tr_ir.expression_map = matched_map
+                            tr_ir.expression_map_name = matched_map.name
+                            break
+        # Bind any remaining tracks whose expression_map_name was populated
+        for tr_ir in tracks:
+            if tr_ir.expression_map is None and tr_ir.expression_map_name:
+                hit_em = map_by_low.get(tr_ir.expression_map_name.strip().lower())
+                if hit_em is not None:
+                    tr_ir.expression_map = hit_em
+
+    project_ir = ProjectIR(
         name=cpr_path.stem,
         source_path=str(cpr_path),
         cubase_version=f"{app.app_name} {app.version}".strip(),
@@ -2405,6 +2473,7 @@ def parse_cpr(path: str | Path) -> ProjectIR:
         time_sigs=time_sigs,
         markers=markers,
         tracks=tracks,
+        expression_maps=expression_maps,
         master_volume_db=master_vol_db,
         master_mute=master_mute,
         master_plugins=master_plugins,
@@ -2412,3 +2481,6 @@ def parse_cpr(path: str | Path) -> ProjectIR:
         warnings=warnings,
         skipped_features=skipped,
     )
+    if expression_maps:
+        attach_expression_maps(project_ir)
+    return project_ir
