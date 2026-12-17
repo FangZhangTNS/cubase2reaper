@@ -155,11 +155,11 @@ def test_independent_audit_catches_release_velocity_mutation_and_orphan_note_and
     parsed = parse_rpp_midi(rpp_path)
     item = parsed.tracks[0][0]
 
-    def _pack_reaper_evts(evs: list[tuple[int, bytes]]) -> str:
+    def _pack_reaper_evts(evs: list[tuple[int, bytes, bool]]) -> str:
         buf = bytearray()
         last_t = 0
-        for t, msg in evs:
-            buf += struct.pack("<iBi", t - last_t, 0, len(msg)) + msg
+        for t, msg, muted in evs:
+            buf += struct.pack("<iBi", t - last_t, 2 if muted else 0, len(msg)) + msg
             last_t = t
         buf += struct.pack("<iBi", 0, 0, 3) + b"\xb0\x7b\x00"
         return base64.b64encode(bytes(buf)).decode("ascii")
@@ -180,9 +180,9 @@ def test_independent_audit_catches_release_velocity_mutation_and_orphan_note_and
     assert host_ok["event_mismatches"] == 0 and host_ok["release_velocity_mismatches"] == 0
 
     mutated_evs = list(item.events)
-    for i, (t, m) in enumerate(mutated_evs):
+    for i, (t, m, ev_m) in enumerate(mutated_evs):
         if (m[0] >> 4) == 0x8:
-            mutated_evs[i] = (t, bytes([m[0], m[1], m[2] ^ 1]))
+            mutated_evs[i] = (t, bytes([m[0], m[1], m[2] ^ 1]), ev_m)
             break
     bad_host = {
         "ok": True,
@@ -469,3 +469,254 @@ def test_expression_map_xml_cpr_extraction_rfmap_v2_and_rpp_ext(tmp_path: Path) 
     exported = export_expression_maps(proj, tmp_path / "maps_out")
     assert any(p.name == "Ample Guitar Test.rfmap" for p in exported)
     assert any(p.name == "expression_maps.manifest.json" for p in exported)
+
+
+def test_verify_rpp_and_compare_midi_fail_on_single_release_velocity_or_cc_value_mutation(tmp_path: Path) -> None:
+    """Single-byte release velocity (64->65) or CC value (63->62) mutation must FAIL both compare_midi and verify_rpp."""
+    proj = ProjectIR(
+        name="control_mutations",
+        source_path="control.cpr",
+        ppq=480,
+        tempos=[TempoPoint(0.0, 120.0, linear=True), TempoPoint(1920.0, 126.0, linear=False)],
+        tracks=[
+            Track(
+                name="G1",
+                kind="midi",
+                midi_parts=[
+                    MidiPart(
+                        name="P1",
+                        start_tick=0.0,
+                        length_ticks=1920.0,
+                        notes=[
+                            MidiNote(0.0, 480.0, 0, 60, 100, release_velocity=64),
+                            MidiNote(480.0, 480.0, 0, 64, 90, release_velocity=64),
+                        ],
+                        ccs=[MidiCC(tick=240.0, channel=0, controller=4, value=63)],
+                    )
+                ],
+            )
+        ],
+    )
+    rpp_p = write_rpp(proj, tmp_path / "control.rpp", catalog=VstCatalog(), include_vst_state=False)
+    from cubase2reaper.verify.rpp_audit import export_rpp_readback_midi
+
+    base_mid = export_rpp_readback_midi(parse_rpp_midi(rpp_p), tmp_path / "base_readback.mid", ppq=960)
+
+    # Baseline unchanged reference must PASS
+    pipe_ok = verify_rpp_pipeline(proj, rpp_p, reference_mid=base_mid, reference_kind="cubase_same_version")
+    assert pipe_ok["overall_status"] == "PASS"
+    assert pipe_ok["reference"]["midi_diff"]["status"] == "PASS"
+    assert pipe_ok["reference"]["midi_diff"]["cc_match"] is True
+    assert pipe_ok["reference"]["midi_diff"]["release_velocity_mismatches"] == 0
+
+    # Control 1: mutate exactly one note_off release velocity 64 -> 65
+    mf_rvel = mido.MidiFile(str(base_mid))
+    changed_rvel = False
+    for tr in mf_rvel.tracks:
+        for msg in tr:
+            if msg.type == "note_off" and msg.velocity == 64:
+                msg.velocity = 65
+                changed_rvel = True
+                break
+        if changed_rvel:
+            break
+    assert changed_rvel
+    ctrl_rvel = tmp_path / "control-note_off.mid"
+    mf_rvel.save(str(ctrl_rvel))
+
+    rep_rvel = compare_midi(ctrl_rvel, base_mid, reference_kind="cubase_same_version")
+    assert rep_rvel.status == "FAIL"
+    assert rep_rvel.exact_hash_match is False
+    assert rep_rvel.release_velocity_mismatches == 1
+
+    pipe_rvel = verify_rpp_pipeline(proj, rpp_p, reference_mid=ctrl_rvel, reference_kind="cubase_same_version")
+    assert pipe_rvel["overall_status"] == "FAIL"
+    assert pipe_rvel["reference"]["midi_diff"]["status"] == "FAIL"
+    assert pipe_rvel["reference"]["midi_diff"]["release_velocity_mismatches"] == 1
+
+    # Control 2: mutate exactly one CC4 value 63 -> 62 (same CC count, value differs)
+    mf_cc = mido.MidiFile(str(base_mid))
+    changed_cc = False
+    for tr in mf_cc.tracks:
+        for msg in tr:
+            if msg.type == "control_change" and msg.control == 4 and msg.value == 63:
+                msg.value = 62
+                changed_cc = True
+                break
+        if changed_cc:
+            break
+    assert changed_cc
+    ctrl_cc = tmp_path / "control-control_change.mid"
+    mf_cc.save(str(ctrl_cc))
+
+    rep_cc = compare_midi(ctrl_cc, base_mid, reference_kind="cubase_same_version")
+    assert rep_cc.status == "FAIL"
+    assert rep_cc.cc_match is False
+
+    pipe_cc = verify_rpp_pipeline(proj, rpp_p, reference_mid=ctrl_cc, reference_kind="cubase_same_version")
+    assert pipe_cc["overall_status"] == "FAIL"
+    assert pipe_cc["reference"]["midi_diff"]["status"] == "FAIL"
+    assert pipe_cc["reference"]["midi_diff"]["cc_match"] is False
+
+
+def test_muted_midi_events_preserved_in_rpp_and_caught_if_dropped_or_unmuted(tmp_path: Path) -> None:
+    """Individually muted notes and CCs must be emitted as REAPER 'Em' events and strictly audited."""
+    proj = ProjectIR(
+        name="muted_events",
+        source_path="muted.cpr",
+        ppq=480,
+        tempos=[TempoPoint(0.0, 120.0)],
+        tracks=[
+            Track(
+                name="Probe",
+                kind="midi",
+                midi_parts=[
+                    MidiPart(
+                        name="Probe",
+                        start_tick=0.0,
+                        length_ticks=1920.0,
+                        notes=[
+                            MidiNote(0.0, 240.0, 0, 60, 80, release_velocity=64, muted=False, event_order=0),
+                            MidiNote(240.0, 240.0, 0, 62, 85, release_velocity=64, muted=True, event_order=1),
+                        ],
+                        ccs=[
+                            MidiCC(tick=240.0, channel=0, controller=11, value=70, muted=True, event_order=2),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    rpp_p = write_rpp(proj, tmp_path / "muted.rpp", catalog=VstCatalog(), include_vst_state=False)
+    rpp_txt = rpp_p.read_text(encoding="utf-8")
+    assert "E 0 90 3c 50" in rpp_txt
+    assert "Em " in rpp_txt and "90 3e 55" in rpp_txt
+    assert "80 3e 40" in rpp_txt
+    assert "b0 0b 46" in rpp_txt
+
+    audit = audit_cpr_vs_rpp(proj, rpp_p)
+    assert audit["status"] == "PASS", audit
+    assert audit["source_notes"] == 2 and audit["rpp_notes"] == 2
+    assert audit["muted_notes"] == 1 and audit["rpp_muted_notes"] == 1
+    assert audit["cc_mismatches"] == 0
+
+    # Dropping muted events (simulating old buggy RPP) must FAIL audit!
+    dropped_txt = "\n".join(ln for ln in rpp_txt.splitlines() if not ln.strip().startswith("Em ")) + "\n"
+    dropped_rpp = tmp_path / "dropped_muted.rpp"
+    dropped_rpp.write_text(dropped_txt, encoding="utf-8")
+    audit_drop = audit_cpr_vs_rpp(proj, dropped_rpp)
+    assert audit_drop["status"] == "FAIL", audit_drop
+    assert audit_drop["source_notes"] == 2 and audit_drop["rpp_notes"] == 1
+    assert audit_drop["unmatched_notes"] == 1 and audit_drop["cc_mismatches"] == 1
+
+    # Unmuting a muted note ('Em' -> 'E') must also FAIL audit!
+    unmuted_rpp = tmp_path / "unmuted.rpp"
+    unmuted_rpp.write_text(rpp_txt.replace("Em ", "E ", 2), encoding="utf-8")
+    audit_unmute = audit_cpr_vs_rpp(proj, unmuted_rpp)
+    assert audit_unmute["status"] == "FAIL", audit_unmute
+
+
+def test_real_cubase_marker_layout_and_pattern_sequencer_decoding(tmp_path: Path) -> None:
+    """Verify real Cubase MMarkerEvent (name + id + flags + f64 tick) and Cubase 14/16 MPatternEvent decoding."""
+    def cstr_z(s: str) -> bytes:
+        b = s.encode("utf-8") + b"\x00"
+        return struct.pack(">I", len(b)) + b
+
+    def cstr_bom(s: str) -> bytes:
+        b = s.encode("utf-8") + b"\x00\xef\xbb\xbf"
+        return struct.pack(">I", len(b)) + b
+
+    def cls_node(name: str, ver: int, body: bytes) -> bytes:
+        return b"\xff\xff\xff\xff" + cstr_z(name) + struct.pack(">HI", ver, len(body)) + body
+
+    def nr_i64(k: str, v: int) -> bytes:
+        return cstr_z(k) + b"\x00\x01" + struct.pack(">q", v)
+
+    def nr_f64(k: str, v: float) -> bytes:
+        return cstr_z(k) + b"\x00\x04" + struct.pack(">d", v)
+
+    def nr_dict(k: str, items: list[bytes]) -> bytes:
+        return cstr_z(k) + b"\x00\x02\x00\x06" + struct.pack(">I", len(items)) + b"".join(items)
+
+    # 1. Real Cubase MMarkerEvent layout: cstr_bom(name) + u32(id) + u16(flags) + f64(tick)
+    def make_marker(name: str, mid: int, tick: float) -> bytes:
+        return cls_node("MMarkerEvent", 0, cstr_bom(name) + struct.pack(">IHd", mid, 0, tick) + b"\x00" * 16)
+
+    mk_track = cls_node(
+        "MMarkerTrackEvent",
+        0,
+        cls_node(
+            "MListNode",
+            0,
+            cstr_bom("Marker") + struct.pack(">Id", 0, 1.0) + make_marker("Intro Swell", 6, 1920.0) + make_marker("Inst Intro", 1, 7680.0),
+        ),
+    )
+
+    # 2. Cubase 16 MInstrumentTrackEvent with MPatternEvent + FAttributes Pattern Bank
+    pat_ev = cls_node(
+        "MPatternEvent",
+        0,
+        struct.pack(">I", 3) + nr_f64("Start", 7680.0) + nr_f64("Length", 3840.0) + nr_i64("patternNr", 0),
+    )
+    step_0 = nr_dict("0", [nr_i64("State", 1), nr_f64("Velocity", 0.8)])
+    step_4 = nr_dict("4", [nr_i64("State", 1)])
+    step_8_off = nr_dict("8", [nr_f64("Velocity", 0.5)])  # State absent -> inactive
+    lane_0 = nr_dict("0", [nr_i64("NrOfSteps", 16), nr_dict("Steps", [step_0, step_4, step_8_off])])
+    pat_0 = nr_dict("0", [nr_i64("NrOfSteps", 16), nr_i64("StepResolution", 3), nr_f64("Swing", 0.0), nr_dict("Lanes", [lane_0])])
+    meta_0 = nr_dict("0", [nr_i64("Pitch", 36), nr_i64("Solo", 0), nr_i64("Mute", 0)])
+    fa_bank = cls_node(
+        "FAttributes",
+        0,
+        struct.pack(">I", 2) + nr_dict("LaneMetaDataList", [meta_0]) + nr_dict("Patterns", [pat_0]),
+    )
+    drum_tr = cls_node(
+        "MInstrumentTrackEvent",
+        3,
+        cls_node("MListNode", 0, cstr_bom("DRUM RACK SHELLS") + pat_ev) + fa_bank,
+    )
+
+    # 3. Track with MPatternEvent but missing Pattern Bank -> must report explicit warning & skipped_feature
+    orphan_pat = cls_node(
+        "MPatternEvent",
+        0,
+        struct.pack(">I", 3) + nr_f64("Start", 0.0) + nr_f64("Length", 1920.0) + nr_i64("patternNr", 0),
+    )
+    orphan_tr = cls_node("MDrumTrackEvent", 3, cls_node("MListNode", 0, cstr_bom("ORPHAN DRUMS") + orphan_pat))
+
+    tempo_ev = cls_node("MTempoTrackEvent", 2, struct.pack(">IfddH", 1, 0.5, 0.0, 0.0, 0))
+    sig_ev = cls_node("MSignatureTrackEvent", 3, struct.pack(">IIHHQ", 1, 0, 4, 4, 0))
+    arr_arch = cls_node("PArrangement", 3, cls_node("MTrackList", 0, tempo_ev + sig_ev + mk_track + drum_tr + orphan_tr))
+    ver_root = cstr_z("Version") + struct.pack(">I", len("PAppVersion")) + b"PAppVersion"
+    ver_arch = cls_node("PAppVersion", 2, b"Cubase\x00Version 16.0.5\x00WIN64\x00UTF-8\x00")
+    arr_root = cstr_z("Arrangement1") + struct.pack(">I", len("PArrangement")) + b"PArrangement"
+    body = (
+        b"ROOT" + struct.pack(">I", len(ver_root)) + ver_root
+        + b"ARCH" + struct.pack(">I", len(ver_arch)) + ver_arch
+        + b"ROOT" + struct.pack(">I", len(arr_root)) + arr_root
+        + b"ARCH" + struct.pack(">I", len(arr_arch)) + arr_arch
+    )
+    cpr = tmp_path / "c16_marker_pattern.cpr"
+    cpr.write_bytes(b"RIFF" + struct.pack(">I", len(body) + 4) + b"NUND" + body)
+
+    proj = parse_cpr(cpr)
+    assert [(m.name, m.tick) for m in proj.markers] == [("Intro Swell", 1920.0), ("Inst Intro", 7680.0)]
+
+    rpp = emit_rpp(proj, catalog=VstCatalog(), include_vst_state=False)
+    # 120 BPM => 1920 ticks = 2.0s, 7680 ticks = 8.0s
+    assert 'MARKER 1 2.000000000 "Intro Swell"' in rpp
+    assert 'MARKER 2 8.000000000 "Inst Intro"' in rpp
+
+    # DRUM RACK SHELLS: 2 bars (3840 ticks) of 16-step 1/16 pattern (1920 ticks/loop) with 2 hits/loop = 4 notes!
+    shells = next(t for t in proj.tracks if t.name == "DRUM RACK SHELLS")
+    assert len(shells.midi_parts) == 1
+    part = shells.midi_parts[0]
+    assert part.start_tick == 7680.0 and part.length_ticks == 3840.0
+    assert [(n.start_tick, n.pitch, n.velocity) for n in part.notes] == [
+        (7680.0, 36, 102),
+        (8160.0, 36, 100),
+        (9600.0, 36, 102),
+        (10080.0, 36, 100),
+    ]
+    assert any("ORPHAN DRUMS" in s for s in proj.skipped_features)
+
+

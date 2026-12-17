@@ -74,7 +74,7 @@ class RppMidiItem:
     position_sec: float
     length_sec: float
     ppq: int
-    events: list[tuple[int, bytes]]  # (cumulative_tick_in_item_ppq, raw_midi_bytes)
+    events: list[tuple[int, bytes, bool]]  # (cumulative_tick_in_item_ppq, raw_midi_bytes, muted)
     muted: bool = False
 
 
@@ -105,7 +105,7 @@ def parse_rpp_midi(rpp_path: str | Path) -> ParsedRppMidi:
     cur_pos: float | None = None
     cur_len: float | None = None
     cur_muted = False
-    cur_events: list[tuple[int, bytes]] = []
+    cur_events: list[tuple[int, bytes, bool]] = []
     cur_tick = 0
     cur_ppq = 0
 
@@ -160,17 +160,17 @@ def parse_rpp_midi(rpp_path: str | Path) -> ParsedRppMidi:
             elif parent == "SOURCE" and in_midi:
                 if tag == "HASDATA" and len(fields) >= 4 and fields[1] == "1" and fields[3] == "QN":
                     cur_ppq = int(fields[2])
-                elif tag in ("E", "e"):
+                elif tag in ("E", "e", "Em", "em"):
                     cur_tick += int(fields[1])
                     msg = bytes.fromhex("".join(fields[2:]))
                     if len(msg) == 3 and (msg[0] >> 4) == 0xD and msg[2] == 0:
                         msg = msg[:2]
-                    cur_events.append((cur_tick, msg))
+                    cur_events.append((cur_tick, msg, tag in ("Em", "em")))
                 elif tag in ("<X", "<x"):
                     cur_tick += int(fields[1])
                     b64_line = next(stream, "").strip()
                     raw_sx = base64.b64decode(b64_line, validate=True)
-                    cur_events.append((cur_tick, b"\xf0" + raw_sx + b"\xf7"))
+                    cur_events.append((cur_tick, b"\xf0" + raw_sx + b"\xf7", False))
                 elif tag == ">":
                     if cur_ppq <= 0 or not cur_events or cur_events[-1][1] != b"\xb0\x7b\x00":
                         raise ValueError("Missing MIDI source terminator (b0 7b 00)")
@@ -245,7 +245,9 @@ def build_rpp_readback_midi(parsed_rpp: ParsedRppMidi, ppq: int = 960) -> mido.M
             if item.muted:
                 continue
             start_qn = parsed_rpp.clock.qn(item.position_sec)
-            for ev_tick, msg in item.events:
+            for ev_tick, msg, ev_muted in item.events:
+                if ev_muted:
+                    continue
                 when_qn = start_qn + ev_tick / item.ppq
                 abs_evs.append((max(0, round(when_qn * ppq)), seq, msg))
                 seq += 1
@@ -452,6 +454,7 @@ def audit_cpr_vs_rpp(
         "source_notes": 0,
         "rpp_notes": 0,
         "muted_notes": 0,
+        "rpp_muted_notes": 0,
         "compared_notes": 0,
         "source_overlaps": 0,
         "preserved_overlaps": 0,
@@ -494,15 +497,17 @@ def audit_cpr_vs_rpp(
             origin_tick = clock.qn(item.position_sec) * ppq
             half_rpp_tick = 0.5 * ppq / item.ppq
 
-            exp_notes_by_kp: dict[tuple[int, int], list[Any]] = defaultdict(list)
-            exp_ons_by_kp: dict[tuple[int, int], list[tuple[float, int]]] = defaultdict(list)
-            exp_offs_by_kp: dict[tuple[int, int], list[tuple[float, int]]] = defaultdict(list)
+            exp_notes_by_kp: dict[tuple[int, int, bool], list[Any]] = defaultdict(list)
+            exp_ons_by_kp: dict[tuple[int, int, bool], list[tuple[float, int]]] = defaultdict(list)
+            exp_offs_by_kp: dict[tuple[int, int, bool], list[tuple[float, int]]] = defaultdict(list)
 
             for n in part.notes:
-                if n.muted or n.velocity <= 0:
-                    result["muted_notes"] += 1
+                if n.velocity <= 0:
                     continue
-                kp = (n.channel & 0x0F, n.pitch & 0x7F)
+                is_m = bool(n.muted)
+                if is_m:
+                    result["muted_notes"] += 1
+                kp = (n.channel & 0x0F, n.pitch & 0x7F, is_m)
                 exp_notes_by_kp[kp].append(n)
                 exp_ons_by_kp[kp].append((n.start_tick, n.velocity & 0x7F))
                 # Zero-duration notes are clamped to +1 RPP tick to prevent stuck notes
@@ -510,16 +515,16 @@ def audit_cpr_vs_rpp(
                 exp_offs_by_kp[kp].append((exp_end, n.release_velocity & 0x7F))
                 result["source_notes"] += 1
 
-            obs_ons_by_kp: dict[tuple[int, int], list[tuple[float, int]]] = defaultdict(list)
-            obs_offs_by_kp: dict[tuple[int, int], list[tuple[float, int]]] = defaultdict(list)
-            obs_ccs: list[tuple[int, int, int, float]] = []
-            obs_pbs: list[tuple[int, int, float]] = []
-            obs_pcs: list[tuple[int, int, float]] = []
-            obs_ats: list[tuple[int, int | None, int, float]] = []
+            obs_ons_by_kp: dict[tuple[int, int, bool], list[tuple[float, int]]] = defaultdict(list)
+            obs_offs_by_kp: dict[tuple[int, int, bool], list[tuple[float, int]]] = defaultdict(list)
+            obs_ccs: list[tuple[int, int, int, bool, float]] = []
+            obs_pbs: list[tuple[int, int, bool, float]] = []
+            obs_pcs: list[tuple[int, int, bool, float]] = []
+            obs_ats: list[tuple[int, int | None, int, bool, float]] = []
             obs_sxs: list[tuple[bytes, float]] = []
 
-            balance: dict[tuple[int, int], int] = defaultdict(int)
-            for ev_tick, msg in item.events:
+            balance: dict[tuple[int, int, bool], int] = defaultdict(int)
+            for ev_tick, msg, ev_muted in item.events:
                 if not msg:
                     continue
                 when = origin_tick + ev_tick * ppq / item.ppq
@@ -531,12 +536,14 @@ def audit_cpr_vs_rpp(
                 kind = status >> 4
                 ch = status & 0x0F
                 if kind == 0x9 and len(msg) >= 3 and msg[2] > 0:
-                    kp = (ch, msg[1] & 0x7F)
+                    kp = (ch, msg[1] & 0x7F, ev_muted)
                     balance[kp] += 1
                     obs_ons_by_kp[kp].append((when, msg[2] & 0x7F))
                     result["rpp_notes"] += 1
+                    if ev_muted:
+                        result["rpp_muted_notes"] += 1
                 elif (kind == 0x8 and len(msg) >= 3) or (kind == 0x9 and len(msg) >= 3 and msg[2] == 0):
-                    kp = (ch, msg[1] & 0x7F)
+                    kp = (ch, msg[1] & 0x7F, ev_muted)
                     if balance[kp] > 0:
                         balance[kp] -= 1
                     else:
@@ -544,16 +551,16 @@ def audit_cpr_vs_rpp(
                         _add_diff({"track": tr_idx, "part": part_idx, "type": "orphan_note_off", "key": list(kp), "tick": round(when, 3)})
                     obs_offs_by_kp[kp].append((when, msg[2] & 0x7F))
                 elif kind == 0xB and len(msg) >= 3:
-                    obs_ccs.append((ch, msg[1] & 0x7F, msg[2] & 0x7F, when))
+                    obs_ccs.append((ch, msg[1] & 0x7F, msg[2] & 0x7F, ev_muted, when))
                 elif kind == 0xE and len(msg) >= 3:
                     pb_val = (((msg[2] & 0x7F) << 7) | (msg[1] & 0x7F)) - 8192
-                    obs_pbs.append((ch, pb_val, when))
+                    obs_pbs.append((ch, pb_val, ev_muted, when))
                 elif kind == 0xC and len(msg) >= 2:
-                    obs_pcs.append((ch, msg[1] & 0x7F, when))
+                    obs_pcs.append((ch, msg[1] & 0x7F, ev_muted, when))
                 elif kind == 0xD and len(msg) >= 2:
-                    obs_ats.append((ch, None, msg[1] & 0x7F, when))
+                    obs_ats.append((ch, None, msg[1] & 0x7F, ev_muted, when))
                 elif kind == 0xA and len(msg) >= 3:
-                    obs_ats.append((ch, msg[1] & 0x7F, msg[2] & 0x7F, when))
+                    obs_ats.append((ch, msg[1] & 0x7F, msg[2] & 0x7F, ev_muted, when))
 
             for kp, rem in balance.items():
                 if rem > 0:
@@ -665,17 +672,16 @@ def audit_cpr_vs_rpp(
                             errs += 1
                 return errs
 
-            exp_ccs = [(c.channel & 0x0F, c.controller & 0x7F, c.value & 0x7F, c.tick) for c in part.ccs if not c.muted]
-            exp_pbs = [(pb.channel & 0x0F, max(-8192, min(8191, pb.value)), pb.tick) for pb in part.pitch_bends if not pb.muted]
-            exp_pcs = [(pc.channel & 0x0F, pc.program & 0x7F, pc.tick) for pc in part.program_changes if not pc.muted]
+            exp_ccs = [(c.channel & 0x0F, c.controller & 0x7F, c.value & 0x7F, bool(c.muted), c.tick) for c in part.ccs]
+            exp_pbs = [(pb.channel & 0x0F, max(-8192, min(8191, pb.value)), bool(pb.muted), pb.tick) for pb in part.pitch_bends]
+            exp_pcs = [(pc.channel & 0x0F, pc.program & 0x7F, bool(pc.muted), pc.tick) for pc in part.program_changes]
             exp_ats = [
-                (at.channel & 0x0F, (at.pitch & 0x7F) if at.pitch is not None else None, at.value & 0x7F, at.tick)
+                (at.channel & 0x0F, (at.pitch & 0x7F) if at.pitch is not None else None, at.value & 0x7F, bool(at.muted), at.tick)
                 for at in part.aftertouches
-                if not at.muted
             ]
             exp_sxs = []
             for sx in part.sysex_events:
-                if sx.muted or not sx.data:
+                if not sx.data:
                     continue
                 body = sx.data[1:] if sx.data.startswith(b"\xf0") else sx.data
                 body = body[:-1] if body.endswith(b"\xf7") else body
@@ -768,7 +774,7 @@ def audit_rpp_vs_reaper_host(
         if host_takes is None:
             # Older audit JSON without raw MIDI_GetAllEvts dump: fall back to note count check
             rpp_note_cnt = sum(
-                1 for item in rpp_items for _, m in item.events if len(m) >= 3 and (m[0] >> 4) == 0x9 and m[2] > 0
+                1 for item in rpp_items for _, m, _ in item.events if len(m) >= 3 and (m[0] >> 4) == 0x9 and m[2] > 0
             )
             host_note_cnt = int(htr.get("midi_note_count", 0))
             if rpp_note_cnt != host_note_cnt:
@@ -782,17 +788,17 @@ def audit_rpp_vs_reaper_host(
 
         for take_idx, (item, htake) in enumerate(zip(rpp_items, host_takes)):
             report["takes_checked"] += 1
-            rpp_stream = [(t, m) for t, m in item.events]
+            rpp_stream = [(t, m, ev_m) for t, m, ev_m in item.events]
             raw_host = decode_reaper_raw_midi_events(htake.get("raw_events_b64", ""))
             # Drop REAPER's trailing All-Notes-Off source terminator if present
             if raw_host and raw_host[-1][2] == b"\xb0\x7b\x00":
                 raw_host.pop()
-            # Normalize Channel Pressure 3-byte padding (0xDn val 00 -> 0xDn val) and drop empty/meta-only
-            host_stream: list[tuple[int, bytes]] = []
-            for t, _flags, m in raw_host:
+            # Normalize Channel Pressure 3-byte padding (0xDn val 00 -> 0xDn val) and preserve REAPER mute flag (bit 1)
+            host_stream: list[tuple[int, bytes, bool]] = []
+            for t, flags, m in raw_host:
                 if len(m) == 3 and (m[0] >> 4) == 0xD and m[2] == 0:
                     m = m[:2]
-                host_stream.append((t, m))
+                host_stream.append((t, m, bool(flags & 2)))
 
             report["total_events_rpp"] += len(rpp_stream)
             report["total_events_host"] += len(host_stream)
@@ -804,17 +810,20 @@ def audit_rpp_vs_reaper_host(
                 extra = c_host - c_rpp
                 report["event_mismatches"] += sum(missing.values()) + sum(extra.values())
                 # Specifically detect release-velocity alteration by REAPER
-                for (t, m), cnt in missing.items():
+                for (t, m, ev_m), cnt in missing.items():
                     if len(m) >= 3 and (m[0] >> 4) == 0x8:
-                        if any(et == t and len(em) >= 3 and em[0] == m[0] and em[1] == m[1] and em[2] != m[2] for (et, em) in extra):
+                        if any(
+                            et == t and em_m == ev_m and len(em) >= 3 and em[0] == m[0] and em[1] == m[1] and em[2] != m[2]
+                            for (et, em, em_m) in extra
+                        ):
                             report["release_velocity_mismatches"] += cnt
                 if len(report["sample_diffs"]) < 10:
                     report["sample_diffs"].append(
                         {
                             "track": tr_idx,
                             "take": take_idx,
-                            "missing_in_host": [(t, m.hex()) for (t, m) in list(missing.elements())[:5]],
-                            "extra_in_host": [(t, m.hex()) for (t, m) in list(extra.elements())[:5]],
+                            "missing_in_host": [(t, m.hex(), ev_m) for (t, m, ev_m) in list(missing.elements())[:5]],
+                            "extra_in_host": [(t, m.hex(), ev_m) for (t, m, ev_m) in list(extra.elements())[:5]],
                         }
                     )
 
@@ -866,22 +875,9 @@ def verify_rpp_pipeline(
             tick_tolerance=int(math.ceil(tick_tolerance)),
             reference_kind=reference_kind,
             tempo_tol_ms=tempo_pass_ms,
+            tempo_max_abs_ms_override=tempo_timeline.get("max_abs_ms"),
         )
         ref_check = report_to_dict(ref_rep)
-        # Use exact continuous RPP clock timeline error (rather than stepped-down SMF readback) for tempo equivalence
-        if tempo_timeline.get("max_abs_ms") is not None:
-            ref_check["tempo_max_abs_ms"] = tempo_timeline["max_abs_ms"]
-            ref_check["tempo_equivalent"] = bool(ref_check["tempo_match"] or tempo_timeline["equivalent"])
-            if (
-                ref_check["status"] == "FAIL"
-                and ref_check["mismatched_notes"] == 0
-                and ref_check["time_sig_match"]
-                and ref_check["tempo_equivalent"]
-                and ref_check["ref_counts"]["cc"] == ref_check["cand_counts"]["cc"]
-                and ref_check["ref_counts"]["pitch_bend"] == ref_check["cand_counts"]["pitch_bend"]
-                and ref_check["ref_counts"]["program_change"] == ref_check["cand_counts"]["program_change"]
-            ):
-                ref_check["status"] = "WARN"
 
     reference_reliable: bool | None = (
         True

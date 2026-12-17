@@ -247,17 +247,58 @@ def _find_cstr_bom(buf: bytes, *, last: bool = False) -> str | None:
     return None
 
 
-def _parse_markers(data: bytes, nodes: list[ArchNode]) -> list[Marker]:
+def _parse_markers(
+    data: bytes,
+    nodes: list[ArchNode],
+    sec_to_tick: Callable[[float], float] | None = None,
+) -> list[Marker]:
+    """Parse Cubase MMarkerEvent nodes into project Markers.
+
+    Real Cubase MMarkerEvent layout:
+      cstr_u32(name) + u32_be(marker_id) + u16_be(flags) + f64_be(pos_value)
+    where pos_value is 480-PPQ ticks in musical mode or seconds when the parent
+    MMarkerTrackEvent's MListNode uses linear timebase.
+    """
     markers: list[Marker] = []
+    linear_ranges: list[tuple[int, int]] = []
+    for nd in nodes:
+        if nd.cls == "MMarkerTrackEvent":
+            ml = nd.find_first("MListNode")
+            if ml is not None and _is_linear_list_node(data, ml):
+                linear_ranges.append((ml.start, ml.end))
+
     for nd in nodes:
         if nd.cls != "MMarkerEvent" or nd.size < 12:
             continue
-        pos_tick = struct.unpack_from(">d", data, nd.start + 2)[0]
-        if not (math.isfinite(pos_tick) and 0.0 <= pos_tick < 1e10):
-            continue
         seg = data[nd.start : nd.end]
-        name = _find_cstr_bom(seg) or "Marker"
-        markers.append(Marker(tick=pos_tick, name=name))
+        is_linear = any(lo <= nd.start < hi for lo, hi in linear_ranges)
+
+        parsed_name: str | None = None
+        pos_val: float | None = None
+
+        # Primary: standard Cubase layout: cstr_u32(name) + u32_be(id) + u16_be(flags) + f64_be(pos)
+        try:
+            cand_name, off = _read_cstr_u32(seg, 0)
+            if off + 14 <= len(seg):
+                _mid, _mflags, cand_pos = struct.unpack_from(">IHd", seg, off)
+                if math.isfinite(cand_pos) and -1e-6 <= cand_pos < 1e10:
+                    parsed_name = cand_name or "Marker"
+                    pos_val = max(0.0, float(cand_pos))
+        except ValueError:
+            pass
+
+        # Fallback: compact synthetic fixture layout (u16 flags + f64 pos + BOM name)
+        if pos_val is None and nd.size >= 12:
+            cand_pos = struct.unpack_from(">d", seg, 2)[0]
+            if math.isfinite(cand_pos) and 0.0 <= cand_pos < 1e10:
+                pos_val = float(cand_pos)
+                parsed_name = _find_cstr_bom(seg) or "Marker"
+
+        if pos_val is None:
+            continue
+        tick = sec_to_tick(pos_val) if (is_linear and sec_to_tick is not None) else pos_val
+        markers.append(Marker(tick=max(0.0, tick), name=parsed_name or "Marker"))
+
     markers.sort(key=lambda m: m.tick)
     return markers
 
@@ -1806,6 +1847,216 @@ def _extract_master_bus(
     return master_plugs, master_autos, master_vol_db, master_mute
 
 
+# Cubase 14/16 Pattern Sequencer StepResolution enum -> step duration in 480-PPQ ticks
+_PATTERN_STEP_RES_TICKS: dict[int, float] = {
+    0: 960.0,   # 1/2
+    1: 480.0,   # 1/4
+    2: 240.0,   # 1/8
+    3: 120.0,   # 1/16
+    4: 60.0,    # 1/32
+    5: 30.0,    # 1/64
+    6: 320.0,   # 1/4T
+    7: 160.0,   # 1/8T
+    8: 80.0,    # 1/16T
+    9: 40.0,    # 1/32T
+}
+
+
+def _parse_fa_record_dict(seg: bytes, max_depth: int = 10) -> dict[str, Any]:
+    """Parse a Cubase FAttributes / MPatternEvent body prefixed by u32_be record count."""
+    if len(seg) < 4:
+        return {}
+    cnt = _u32(seg, 0)
+    if cnt == 0 or cnt > 4096:
+        return {}
+    pos = 4
+    out: dict[str, Any] = {}
+    for _ in range(cnt):
+        if pos >= len(seg):
+            break
+        try:
+            (k, v), pos = parse_named_record(seg, pos, max_depth=max_depth)
+            out[k] = v
+        except ValueError:
+            break
+    return out
+
+
+def _decode_pattern_parts(
+    data: bytes,
+    track_node: ArchNode,
+    list_node: ArchNode,
+    track_name: str,
+    warnings: list[str],
+    skipped_out: list[str] | None = None,
+    is_linear: bool = False,
+    sec_to_tick: Callable[[float], float] | None = None,
+) -> list[MidiPart]:
+    """Decode Cubase 14/16 MPatternEvent + FAttributes Pattern Sequencer banks into MidiParts."""
+    pat_events = list_node.find_children("MPatternEvent")
+    if not pat_events:
+        return []
+
+    # Locate the track's Pattern Bank FAttributes node (contains 'Patterns' and 'LaneMetaDataList')
+    pat_bank: dict[str, Any] = {}
+    for fa in track_node.walk():
+        if fa.cls != "FAttributes":
+            continue
+        seg = data[fa.start : fa.end]
+        if b"Patterns\x00" not in seg:
+            continue
+        parsed_fa = _parse_fa_record_dict(seg, max_depth=10)
+        if isinstance(parsed_fa.get("Patterns"), dict):
+            pat_bank = parsed_fa
+            break
+
+    patterns_map = pat_bank.get("Patterns") if isinstance(pat_bank.get("Patterns"), dict) else None
+    lane_meta_map = pat_bank.get("LaneMetaDataList") if isinstance(pat_bank.get("LaneMetaDataList"), dict) else {}
+    if not patterns_map:
+        msg = f"Pattern Sequencer events on track '{track_name}' ({len(pat_events)} event(s)) have no decodable Patterns bank"
+        warnings.append(msg)
+        if skipped_out is not None and msg not in skipped_out:
+            skipped_out.append(msg)
+        return []
+
+    any_lane_solo = any(
+        isinstance(m, dict) and bool(m.get("Solo", 0))
+        for m in lane_meta_map.values()
+    )
+
+    parts: list[MidiPart] = []
+    has_stochastic = False
+    undecoded_count = 0
+
+    for pe_idx, pe in enumerate(pat_events):
+        rec = _parse_fa_record_dict(data[pe.start : pe.end], max_depth=4)
+        raw_start = rec.get("Start")
+        raw_len = rec.get("Length")
+        pat_nr = rec.get("patternNr", 0)
+        if not (isinstance(raw_start, (int, float)) and isinstance(raw_len, (int, float)) and raw_len > 0):
+            undecoded_count += 1
+            continue
+
+        if is_linear and sec_to_tick is not None:
+            part_start = max(0.0, sec_to_tick(float(raw_start)))
+            part_end = max(part_start, sec_to_tick(float(raw_start) + float(raw_len)))
+            part_len = part_end - part_start
+        else:
+            part_start = max(0.0, float(raw_start))
+            part_len = max(0.0, float(raw_len))
+            part_end = part_start + part_len
+
+        pat_def = patterns_map.get(str(pat_nr))
+        if not isinstance(pat_def, dict):
+            undecoded_count += 1
+            continue
+
+        pat_steps = int(pat_def.get("NrOfSteps") or 16)
+        step_res = int(pat_def.get("StepResolution", 3))
+        step_ticks = _PATTERN_STEP_RES_TICKS.get(step_res, 120.0)
+        pat_swing = float(pat_def.get("Swing", 0.0) or 0.0)
+        lanes = pat_def.get("Lanes") if isinstance(pat_def.get("Lanes"), dict) else {}
+        if isinstance(pat_def.get("AutoLanes"), dict) and pat_def["AutoLanes"]:
+            has_stochastic = True
+
+        notes: list[MidiNote] = []
+        ev_seq = 0
+
+        for lane_key, lane_def in sorted(lanes.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 9999):
+            if not isinstance(lane_def, dict):
+                continue
+            steps = lane_def.get("Steps")
+            if not isinstance(steps, dict) or not steps:
+                continue
+            meta = lane_meta_map.get(str(lane_key))
+            if not isinstance(meta, dict):
+                continue
+            pitch = meta.get("Pitch")
+            if not isinstance(pitch, int) or not (0 <= pitch <= 127):
+                continue
+            lane_muted = bool(meta.get("Mute", 0)) or (any_lane_solo and not bool(meta.get("Solo", 0)))
+            lane_steps = max(1, int(lane_def.get("NrOfSteps") or pat_steps))
+            lane_offset = float(lane_def.get("Offset", 0.0) or 0.0)
+            lane_swing = float(lane_def["Swing"]) if "Swing" in lane_def and lane_def["Swing"] is not None else pat_swing
+            lane_cycle_ticks = lane_steps * step_ticks
+
+            # Collect active steps once per lane, ordered chronologically
+            active_steps: list[tuple[int, dict[str, Any]]] = []
+            for sk, sd in steps.items():
+                if not isinstance(sd, dict) or not str(sk).isdigit():
+                    continue
+                if sd.get("State", 0) != 1:
+                    continue
+                s_idx = int(sk)
+                if 0 <= s_idx < lane_steps:
+                    if "VelVar" in sd or "Probability" in sd:
+                        has_stochastic = True
+                    active_steps.append((s_idx, sd))
+            active_steps.sort(key=lambda x: x[0])
+            if not active_steps:
+                continue
+
+            cycle = 0
+            while cycle * lane_cycle_ticks < part_len - 1e-6:
+                base_cycle_tick = cycle * lane_cycle_ticks
+                for s_idx, sd in active_steps:
+                    rel_t = base_cycle_tick + (s_idx + lane_offset) * step_ticks
+                    if s_idx % 2 == 1 and abs(lane_swing) > 1e-6:
+                        rel_t += lane_swing * step_ticks * 0.5
+                    if rel_t < -1e-6:
+                        rel_t = 0.0
+                    if rel_t >= part_len - 1e-6:
+                        continue
+                    note_start = part_start + rel_t
+                    raw_gate = sd.get("Length")
+                    gate_mult = float(raw_gate) if isinstance(raw_gate, (int, float)) and raw_gate > 0 else 1.0
+                    note_dur = min(step_ticks * gate_mult, max(1.0, part_end - note_start))
+                    raw_vel = sd.get("Velocity")
+                    if isinstance(raw_vel, (int, float)) and math.isfinite(raw_vel):
+                        vel = max(1, min(127, round(float(raw_vel) * 127.0))) if raw_vel <= 1.0 else max(1, min(127, round(float(raw_vel))))
+                    else:
+                        vel = 100
+                    notes.append(
+                        MidiNote(
+                            start_tick=note_start,
+                            duration_ticks=note_dur,
+                            channel=0,
+                            pitch=pitch,
+                            velocity=vel,
+                            release_velocity=64,
+                            muted=lane_muted,
+                            event_order=ev_seq,
+                        )
+                    )
+                    ev_seq += 1
+                cycle += 1
+
+        notes.sort(key=lambda n: (n.start_tick, n.pitch, n.event_order))
+        part_muted = bool(rec.get("Mute") or rec.get("Muted"))
+        parts.append(
+            MidiPart(
+                name=f"Pattern {int(pat_nr) + 1}" if isinstance(pat_nr, int) else f"Pattern {pe_idx + 1}",
+                start_tick=part_start,
+                length_ticks=part_len,
+                offset_ticks=0.0,
+                notes=notes,
+                muted=part_muted,
+            )
+        )
+
+    if undecoded_count > 0:
+        msg = f"Track '{track_name}': {undecoded_count}/{len(pat_events)} Pattern Sequencer event(s) could not be decoded"
+        warnings.append(msg)
+        if skipped_out is not None and msg not in skipped_out:
+            skipped_out.append(msg)
+    if has_stochastic and skipped_out is not None:
+        note = "Pattern Sequencer stochastic parameters (VelVar/Probability/AutoLanes) materialized at nominal step velocity"
+        if note not in skipped_out:
+            skipped_out.append(note)
+
+    return parts
+
+
 def _parse_track_list(
     data: bytes,
     tlist_node: ArchNode,
@@ -1822,6 +2073,7 @@ def _parse_track_list(
     auto_track_by_ref: dict[int, ArchNode] | None = None,
     pending_multiout_links: list[tuple[Track, Track, int]] | None = None,
     rack_automations_out: list[AutomationLane] | None = None,
+    skipped_out: list[str] | None = None,
 ) -> None:
     bus_uid_pat = struct.pack(">I", 8) + b"Bus UID\x00"
     for child in tlist_node.children:
@@ -1872,6 +2124,7 @@ def _parse_track_list(
                     auto_track_by_ref=auto_track_by_ref,
                     pending_multiout_links=pending_multiout_links,
                     rack_automations_out=rack_automations_out,
+                    skipped_out=skipped_out,
                 )
             if not nested:
                 continue
@@ -1879,11 +2132,15 @@ def _parse_track_list(
             nested[-1].folder_depth -= 1
             tracks_out.extend(nested)
 
-        elif child.cls in ("MInstrumentTrackEvent", "MMidiTrackEvent"):
+        elif child.cls in ("MInstrumentTrackEvent", "MMidiTrackEvent", "MDrumTrackEvent"):
             list_node = child.find_first("MListNode")
             tr_name = _read_first_cstr(data, list_node) if list_node else ""
-            is_inst = child.cls == "MInstrumentTrackEvent"
-            mixer_node = child.find_first("MInstrumentTrack") or child.find_first("MMidiTrack")
+            is_inst = child.cls in ("MInstrumentTrackEvent", "MDrumTrackEvent")
+            mixer_node = (
+                child.find_first("MInstrumentTrack")
+                or child.find_first("MDrumTrack")
+                or child.find_first("MMidiTrack")
+            )
             sub_outputs: list[dict[str, Any]] = []
             host_nchan = 2
             if mixer_node is not None and is_inst:
@@ -1921,6 +2178,19 @@ def _parse_track_list(
                     )
                     if part is not None:
                         midi_parts.append(part)
+                pattern_parts = _decode_pattern_parts(
+                    data,
+                    child,
+                    list_node,
+                    name,
+                    warnings,
+                    skipped_out=skipped_out,
+                    is_linear=is_linear,
+                    sec_to_tick=sec_to_tick,
+                )
+                if pattern_parts:
+                    midi_parts.extend(pattern_parts)
+                    midi_parts.sort(key=lambda mp: mp.start_tick)
 
             host_tr = Track(
                 name=name,
@@ -2157,8 +2427,8 @@ def parse_cpr(path: str | Path) -> ProjectIR:
 
     tempos = _parse_tempo_track(data, nodes)
     time_sigs = _parse_signature_track(data, nodes)
-    markers = _parse_markers(data, nodes)
     sec_to_tick = ProjectIR(name="", source_path="", ppq=DEFAULT_PPQ, tempos=tempos).seconds_to_tick
+    markers = _parse_markers(data, nodes, sec_to_tick=sec_to_tick)
 
     tracks: list[Track] = []
     clip_registry: dict[str, AudioClipRef] = {}
@@ -2204,6 +2474,7 @@ def parse_cpr(path: str | Path) -> ProjectIR:
             auto_track_by_ref=auto_track_by_ref,
             pending_multiout_links=pending_multiout_links,
             rack_automations_out=rack_automations,
+            skipped_out=skipped,
         )
         master_plugins, master_automations, master_vol_db, master_mute = _extract_master_bus(
             data,

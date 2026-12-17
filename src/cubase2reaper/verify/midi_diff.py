@@ -39,6 +39,9 @@ class MidiDiffReport:
     tempo_match: bool
     time_sig_match: bool
     sample_diffs: list[dict[str, Any]]
+    cc_match: bool = True
+    pitch_bend_match: bool = True
+    program_change_match: bool = True
     tempo_equivalent: bool = True
     tempo_max_abs_ms: float | None = None
     release_velocity_mismatches: int = 0
@@ -216,27 +219,25 @@ def canonicalize_midi(path: str | Path | mido.MidiFile, target_ppq: int = 480) -
         {json.dumps(e, sort_keys=True): e for e in time_sig_events}.values(),
         key=lambda e: (e["tick"], e["numerator"], e["denominator"]),
     )
-    notes.sort(key=lambda e: (e["start"], e["channel"], e["note"], e["duration"], e["velocity"]))
+    notes.sort(
+        key=lambda e: (
+            e["start"],
+            e["channel"],
+            e["note"],
+            e["duration"],
+            e["velocity"],
+            e["release_velocity"],
+        )
+    )
     control_changes.sort(key=lambda e: (e["tick"], e["channel"], e["control"], e["value"]))
     pitch_bends.sort(key=lambda e: (e["tick"], e["channel"], e["pitch"]))
     program_changes.sort(key=lambda e: (e["tick"], e["channel"], e["program"]))
 
-    # Keep canonical SHA-256 payload keys compatible with SMFs using note_on vel=0 (release_velocity audited separately)
-    hash_notes = [
-        {
-            "channel": n["channel"],
-            "note": n["note"],
-            "start": n["start"],
-            "duration": n["duration"],
-            "velocity": n["velocity"],
-        }
-        for n in notes
-    ]
     payload = {
         "ticks_per_beat": target_ppq,
         "tempo_events": tempo_events,
         "time_sig_events": time_sig_events,
-        "notes": hash_notes,
+        "notes": notes,
         "control_changes": control_changes,
         "pitch_bends": pitch_bends,
         "program_changes": program_changes,
@@ -264,6 +265,7 @@ def compare_midi(
     tick_tolerance: int = 1,
     reference_kind: str = "unknown",
     tempo_tol_ms: float = 2.0,
+    tempo_max_abs_ms_override: float | None = None,
 ) -> MidiDiffReport:
     """Compare two MIDI files by canonical SHA-256, per-note alignment, and tempo timeline equivalence."""
     ref = canonicalize_midi(ref_path, target_ppq=target_ppq)
@@ -277,7 +279,11 @@ def compare_midi(
             for r, c in zip(ref.tempo_events, cand.tempo_events)
         )
     )
-    tempo_max_abs_ms = measure_smf_tempo_timeline_error(ref_path, cand_path)
+    tempo_max_abs_ms = (
+        tempo_max_abs_ms_override
+        if tempo_max_abs_ms_override is not None
+        else measure_smf_tempo_timeline_error(ref_path, cand_path)
+    )
     tempo_equivalent = tempo_match or (tempo_max_abs_ms is not None and tempo_max_abs_ms <= tempo_tol_ms)
     time_sig_match = ref.time_sig_events == cand.time_sig_events
 
@@ -298,8 +304,8 @@ def compare_midi(
         cand_groups.setdefault((cn["channel"], cn["note"], cn["velocity"]), []).append(cn)
 
     for key in sorted(set(ref_groups.keys()) | set(cand_groups.keys())):
-        rlist = sorted(ref_groups.get(key, []), key=lambda e: (e["start"], e["duration"]))
-        clist = sorted(cand_groups.get(key, []), key=lambda e: (e["start"], e["duration"]))
+        rlist = sorted(ref_groups.get(key, []), key=lambda e: (e["start"], e["duration"], e.get("release_velocity", 0)))
+        clist = sorted(cand_groups.get(key, []), key=lambda e: (e["start"], e["duration"], e.get("release_velocity", 0)))
         n_min = min(len(rlist), len(clist))
         for i in range(n_min):
             rn = rlist[i]
@@ -309,10 +315,15 @@ def compare_midi(
             d_dur = abs(rn["duration"] - cn["duration"])
             max_start_delta = max(max_start_delta, d_start)
             max_dur_delta = max(max_dur_delta, d_dur)
-            if rn.get("release_velocity", 0) != cn.get("release_velocity", 0):
+            rvel_diff = rn.get("release_velocity", 0) != cn.get("release_velocity", 0)
+            if rvel_diff:
                 release_velocity_mismatches += 1
-            if d_start <= tick_tolerance and d_end <= tick_tolerance:
+            if d_start <= tick_tolerance and d_end <= tick_tolerance and not rvel_diff:
                 matched += 1
+            elif d_start <= tick_tolerance and d_end <= tick_tolerance and rvel_diff:
+                matched += 1
+                if len(sample_diffs) < 10:
+                    sample_diffs.append({"type": "release_velocity", "key": list(key), "index": i, "ref": rn, "cand": cn})
             else:
                 mismatched += 1
                 if len(sample_diffs) < 10:
@@ -360,10 +371,11 @@ def compare_midi(
         else (False if reference_kind in ("vendor_demo", "historical") else None)
     )
 
-    if exact:
+    if exact and release_velocity_mismatches == 0:
         status = "PASS"
     elif (
         mismatched == 0
+        and release_velocity_mismatches == 0
         and (tempo_match or tempo_equivalent)
         and time_sig_match
         and cc_match
@@ -402,6 +414,9 @@ def compare_midi(
         tempo_match=tempo_match,
         time_sig_match=time_sig_match,
         sample_diffs=sample_diffs,
+        cc_match=cc_match,
+        pitch_bend_match=pb_match,
+        program_change_match=pc_match,
         tempo_equivalent=tempo_equivalent,
         tempo_max_abs_ms=tempo_max_abs_ms,
         release_velocity_mismatches=release_velocity_mismatches,

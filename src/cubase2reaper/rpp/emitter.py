@@ -499,27 +499,23 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = Fa
     min_ev_tick = part.start_tick
     max_ev_tick = part.start_tick + part.length_ticks
     for n in part.notes:
-        if not n.muted:
+        if n.velocity > 0:
             min_ev_tick = min(min_ev_tick, max(0.0, n.start_tick))
             max_ev_tick = max(max_ev_tick, max(0.0, n.start_tick + n.duration_ticks))
     for c in part.ccs:
-        if not c.muted:
-            min_ev_tick = min(min_ev_tick, max(0.0, c.tick))
-            max_ev_tick = max(max_ev_tick, max(0.0, c.tick))
+        min_ev_tick = min(min_ev_tick, max(0.0, c.tick))
+        max_ev_tick = max(max_ev_tick, max(0.0, c.tick))
     for pb in part.pitch_bends:
-        if not pb.muted:
-            min_ev_tick = min(min_ev_tick, max(0.0, pb.tick))
-            max_ev_tick = max(max_ev_tick, max(0.0, pb.tick))
+        min_ev_tick = min(min_ev_tick, max(0.0, pb.tick))
+        max_ev_tick = max(max_ev_tick, max(0.0, pb.tick))
     for pc in part.program_changes:
-        if not pc.muted:
-            min_ev_tick = min(min_ev_tick, max(0.0, pc.tick))
-            max_ev_tick = max(max_ev_tick, max(0.0, pc.tick))
+        min_ev_tick = min(min_ev_tick, max(0.0, pc.tick))
+        max_ev_tick = max(max_ev_tick, max(0.0, pc.tick))
     for at in part.aftertouches:
-        if not at.muted:
-            min_ev_tick = min(min_ev_tick, max(0.0, at.tick))
-            max_ev_tick = max(max_ev_tick, max(0.0, at.tick))
+        min_ev_tick = min(min_ev_tick, max(0.0, at.tick))
+        max_ev_tick = max(max_ev_tick, max(0.0, at.tick))
     for sx in part.sysex_events:
-        if not sx.muted and sx.data:
+        if sx.data:
             min_ev_tick = min(min_ev_tick, max(0.0, sx.tick))
             max_ev_tick = max(max_ev_tick, max(0.0, sx.tick))
 
@@ -530,61 +526,65 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = Fa
     len_sec = max(0.01, end_sec - pos_sec)
 
     scale = REAPER_MIDI_PPQ / project.ppq
-    # Tuple: (tick_rel, type_order, seq_idx, hex_msg)
-    events: list[tuple[int, int, int, str]] = []
+    # Tuple: (tick_rel, type_order, seq_idx, muted, hex_msg)
+    events: list[tuple[int, int, int, bool, str]] = []
     next_seq = 0
 
-    raw_notes: list[tuple[int, int, int, int, int, int, int]] = []
+    raw_notes: list[tuple[int, int, int, int, int, int, int, bool]] = []
     for n in part.notes:
-        if n.muted or n.velocity <= 0:
+        if n.velocity <= 0:
             continue
         s_rel = max(0, round((n.start_tick - item_start_tick) * scale))
         e_rel = max(s_rel, round((n.start_tick + n.duration_ticks - item_start_tick) * scale))
         seq = n.event_order if n.event_order >= 0 else next_seq
         next_seq += 1
         raw_notes.append(
-            (s_rel, e_rel, n.channel & 0x0F, n.pitch & 0x7F, n.velocity & 0x7F, n.release_velocity & 0x7F, seq)
+            (s_rel, e_rel, n.channel & 0x0F, n.pitch & 0x7F, n.velocity & 0x7F, n.release_velocity & 0x7F, seq, bool(n.muted))
         )
 
     if trim_overlaps:
-        # Optional legacy overlap-trimming mode
-        raw_notes.sort(key=lambda x: (x[2], x[3], x[0], x[1], x[6]))
-        for idx, (s_rel, e_rel, ch, pitch, vel, rvel, seq) in enumerate(raw_notes):
-            if idx + 1 < len(raw_notes):
-                ns, _, nch, npitch, _, _, _ = raw_notes[idx + 1]
+        # Optional legacy overlap-trimming mode: only trim overlaps among audible (non-muted) notes
+        active_notes = [x for x in raw_notes if not x[7]]
+        muted_notes = [x for x in raw_notes if x[7]]
+        active_notes.sort(key=lambda x: (x[2], x[3], x[0], x[1], x[6]))
+        for idx, (s_rel, e_rel, ch, pitch, vel, rvel, seq, is_m) in enumerate(active_notes):
+            if idx + 1 < len(active_notes):
+                ns, _, nch, npitch, _, _, _, _ = active_notes[idx + 1]
                 if nch == ch and npitch == pitch and e_rel > ns:
                     e_rel = ns
             if e_rel <= s_rel:
                 if (
-                    idx + 1 < len(raw_notes)
-                    and raw_notes[idx + 1][2] == ch
-                    and raw_notes[idx + 1][3] == pitch
-                    and raw_notes[idx + 1][0] == s_rel
+                    idx + 1 < len(active_notes)
+                    and active_notes[idx + 1][2] == ch
+                    and active_notes[idx + 1][3] == pitch
+                    and active_notes[idx + 1][0] == s_rel
                 ):
                     continue
                 e_rel = s_rel + 1
-            events.append((s_rel, 2, seq, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
-            events.append((e_rel, 1, seq, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
-    else:
-        # Lossless raw event mode: preserve overlapping same-pitch notes, exact durations, release velocity & order
-        for s_rel, e_rel, ch, pitch, vel, rvel, seq in raw_notes:
+            events.append((s_rel, 2, seq, is_m, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
+            events.append((e_rel, 1, seq, is_m, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
+        for s_rel, e_rel, ch, pitch, vel, rvel, seq, is_m in muted_notes:
             if e_rel <= s_rel:
                 e_rel = s_rel + 1
-            events.append((s_rel, 2, seq, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
-            events.append((e_rel, 1, seq, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
+            events.append((s_rel, 2, seq, is_m, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
+            events.append((e_rel, 1, seq, is_m, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
+    else:
+        # Lossless raw event mode: preserve overlapping same-pitch notes, exact durations, release velocity,
+        # original order, and per-event mute flags (REAPER 'Em' vs 'E').
+        for s_rel, e_rel, ch, pitch, vel, rvel, seq, is_m in raw_notes:
+            if e_rel <= s_rel:
+                e_rel = s_rel + 1
+            events.append((s_rel, 2, seq, is_m, f"{0x90 | ch:02x} {pitch:02x} {vel:02x}"))
+            events.append((e_rel, 1, seq, is_m, f"{0x80 | ch:02x} {pitch:02x} {rvel:02x}"))
 
     for cc in part.ccs:
-        if cc.muted:
-            continue
         t_rel = max(0, round((cc.tick - item_start_tick) * scale))
         ch = cc.channel & 0x0F
         seq = cc.event_order if cc.event_order >= 0 else next_seq
         next_seq += 1
-        events.append((t_rel, 0, seq, f"{0xB0 | ch:02x} {cc.controller & 0x7F:02x} {cc.value & 0x7F:02x}"))
+        events.append((t_rel, 0, seq, bool(cc.muted), f"{0xB0 | ch:02x} {cc.controller & 0x7F:02x} {cc.value & 0x7F:02x}"))
 
     for pb in part.pitch_bends:
-        if pb.muted:
-            continue
         t_rel = max(0, round((pb.tick - item_start_tick) * scale))
         raw = max(0, min(16383, pb.value + 8192))
         lsb = raw & 0x7F
@@ -592,31 +592,27 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = Fa
         ch = pb.channel & 0x0F
         seq = pb.event_order if pb.event_order >= 0 else next_seq
         next_seq += 1
-        events.append((t_rel, 0, seq, f"{0xE0 | ch:02x} {lsb:02x} {msb:02x}"))
+        events.append((t_rel, 0, seq, bool(pb.muted), f"{0xE0 | ch:02x} {lsb:02x} {msb:02x}"))
 
     for pc in part.program_changes:
-        if pc.muted:
-            continue
         t_rel = max(0, round((pc.tick - item_start_tick) * scale))
         ch = pc.channel & 0x0F
         seq = pc.event_order if pc.event_order >= 0 else next_seq
         next_seq += 1
-        events.append((t_rel, 0, seq, f"{0xC0 | ch:02x} {pc.program & 0x7F:02x}"))
+        events.append((t_rel, 0, seq, bool(pc.muted), f"{0xC0 | ch:02x} {pc.program & 0x7F:02x}"))
 
     for at in part.aftertouches:
-        if at.muted:
-            continue
         t_rel = max(0, round((at.tick - item_start_tick) * scale))
         ch = at.channel & 0x0F
         seq = at.event_order if at.event_order >= 0 else next_seq
         next_seq += 1
         if at.pitch is None:
-            events.append((t_rel, 0, seq, f"{0xD0 | ch:02x} {at.value & 0x7F:02x} 00"))
+            events.append((t_rel, 0, seq, bool(at.muted), f"{0xD0 | ch:02x} {at.value & 0x7F:02x} 00"))
         else:
-            events.append((t_rel, 0, seq, f"{0xA0 | ch:02x} {at.pitch & 0x7F:02x} {at.value & 0x7F:02x}"))
+            events.append((t_rel, 0, seq, bool(at.muted), f"{0xA0 | ch:02x} {at.pitch & 0x7F:02x} {at.value & 0x7F:02x}"))
 
     for sx in part.sysex_events:
-        if sx.muted or not sx.data:
+        if not sx.data:
             continue
         t_rel = max(0, round((sx.tick - item_start_tick) * scale))
         raw_sx = sx.data
@@ -628,7 +624,7 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = Fa
             b64_sx = base64.b64encode(raw_sx).decode("ascii")
             seq = sx.event_order if sx.event_order >= 0 else next_seq
             next_seq += 1
-            events.append((t_rel, 0, seq, f"__SYSEX__:{b64_sx}"))
+            events.append((t_rel, 0, seq, bool(sx.muted), f"__SYSEX__:{b64_sx}"))
 
     events.sort(key=lambda x: (x[0], x[1], x[2]))
 
@@ -647,7 +643,7 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = Fa
     ]
 
     last_t = 0
-    for tick_rel, _, _, hex_msg in events:
+    for tick_rel, _, _, is_muted, hex_msg in events:
         dt = max(0, tick_rel - last_t)
         last_t = tick_rel
         if hex_msg.startswith("__SYSEX__:"):
@@ -656,7 +652,8 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart, trim_overlaps: bool = Fa
             lines.append(f"          {b64_sx}")
             lines.append("        >")
         else:
-            lines.append(f"        E {dt} {hex_msg}")
+            ev_tag = "Em" if is_muted else "E"
+            lines.append(f"        {ev_tag} {dt} {hex_msg}")
 
     end_rel = max(last_t, round((item_end_tick - item_start_tick) * scale))
     lines.append(f"        E {max(0, end_rel - last_t)} b0 7b 00")
