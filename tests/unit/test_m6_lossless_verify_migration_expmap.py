@@ -880,4 +880,122 @@ def test_sysex_full_f0_f7_framing_and_muted_sysex_honest_reporting(tmp_path: Pat
     assert audit_mut_wrong["sysex_mismatches"] == 1
 
 
+def test_audio_event_frts_stretch_ftip_pitch_freewarp_tnfc_and_bounds_audit(tmp_path: Path) -> None:
+    """Verify FrtS time-stretch, FtiP pitch, Free Warp vs Musical Mode, nested tNFC events, and audio bounds audit."""
+    import wave
+    from cubase2reaper.verify.rpp_audit import audit_rpp_audio_bounds
+
+    def cstr_z(s: str) -> bytes:
+        b = s.encode("utf-8") + b"\x00"
+        return struct.pack(">I", len(b)) + b
+
+    def cstr_bom(s: str) -> bytes:
+        b = s.encode("utf-8") + b"\x00\xef\xbb\xbf"
+        return struct.pack(">I", len(b)) + b
+
+    def cls_node(name: str, ver: int, body: bytes) -> bytes:
+        return b"\xff\xff\xff\xff" + cstr_z(name) + struct.pack(">HI", ver, len(body)) + body
+
+    # Create a real 14.942971s WAV (658985 frames @ 44100 Hz) in Audio/
+    audio_dir = tmp_path / "Audio"
+    audio_dir.mkdir()
+    wav_path = audio_dir / "VO_Lead.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"\x00\x00" * 658985)
+
+    # Free Warp clip: explicit time_domain=10 (sample frames) + sample-to-sample PAudioWarpScale -> NOT Musical Mode!
+    fn_node = cls_node("FNPath", 0, cstr_bom("VO_Lead.wav") + str(audio_dir).encode("utf-8") + b"\x00")
+    af_node = cls_node("AudioFile", 1, struct.pack(">QHHHf", 658985, 16, 0, 1, 44100.0) + b"\x00" * 8)
+    fw_ws = cls_node("PAudioWarpScale", 2, struct.pack(">Idddd", 2, 0.0, 0.0, 658985.0, 658985.0))
+    clip_body = cstr_bom("VO_Lead") + struct.pack(">Id", 10, 1.0 / 44100.0) + fn_node + fw_ws + af_node
+    clip_node = cls_node("PAudioClip", 4, clip_body)
+
+    # Event 2 (nested inside Event 1's tNFC): stretched 4.307479x (FrtS) + transposed +1.0 st (FtiP) + 30ms fade-in
+    frts = 4.307479224377
+    ftip = 2.0 ** (1.0 / 12.0)
+    fi_node = cls_node("MFadeIn", 0, b"\x00" * 52 + struct.pack(">dddd", 1323.0, 0.0, 1.0, 0.5))
+    ev2_attrs = (
+        struct.pack(">I", 2)
+        + b"FrtS" + struct.pack(">Hd", 0x0004, frts)
+        + b"FtiP" + struct.pack(">Hd", 0x0004, ftip)
+    )
+    ev2_node = cls_node(
+        "MAudioEvent",
+        6,
+        struct.pack(">Hddd", 0, 67357.164, 79652.73477927921, 2746157.964551116)
+        + struct.pack(">I", 0)  # ref=0 (falls back to clip_registry by ev_name)
+        + ev2_attrs
+        + fi_node
+        + cstr_bom("VO_Lead")
+        + struct.pack(">If", 0, 1.0),
+    )
+
+    # Event 1: unstretched lead clip with inline PAudioClip and tNFC (0x0092) embedding Event 2 inline
+    ev1_attrs = struct.pack(">I", 1) + b"tNFC" + struct.pack(">H", 0x0092) + ev2_node
+    ev1_node = cls_node(
+        "MAudioEvent",
+        6,
+        struct.pack(">Hddd", 0, 53258.843, 626369.511701125, 0.0)
+        + clip_node
+        + ev1_attrs
+        + cstr_bom("VO_Lead")
+        + struct.pack(">If", 0, 1.0),
+    )
+
+    tr_node = cls_node("MAudioTrackEvent", 3, cls_node("MListNode", 0, cstr_bom("VO Pre Lead") + ev1_node))
+    tempo_ev = cls_node("MTempoTrackEvent", 2, struct.pack(">IfddH", 1, 60.0 / 122.0, 0.0, 0.0, 0))
+    sig_ev = cls_node("MSignatureTrackEvent", 3, struct.pack(">IIHHQ", 1, 0, 4, 4, 0))
+    arr_arch = cls_node("PArrangement", 3, cls_node("MTrackList", 0, tempo_ev + sig_ev + tr_node))
+    ver_root = cstr_z("Version") + struct.pack(">I", len("PAppVersion")) + b"PAppVersion"
+    ver_arch = cls_node("PAppVersion", 2, b"Cubase\x00Version 16.0.5\x00WIN64\x00UTF-8\x00")
+    arr_root = cstr_z("Arrangement1") + struct.pack(">I", len("PArrangement")) + b"PArrangement"
+    body = (
+        b"ROOT" + struct.pack(">I", len(ver_root)) + ver_root
+        + b"ARCH" + struct.pack(">I", len(ver_arch)) + ver_arch
+        + b"ROOT" + struct.pack(">I", len(arr_root)) + arr_root
+        + b"ARCH" + struct.pack(">I", len(arr_arch)) + arr_arch
+    )
+    cpr = tmp_path / "frts_freewarp_tnfc.cpr"
+    cpr.write_bytes(b"RIFF" + struct.pack(">I", len(body) + 4) + b"NUND" + body)
+
+    proj = parse_cpr(cpr)
+    evs = proj.tracks[0].audio_events
+    assert len(evs) == 2  # Both Event 1 and nested tNFC Event 2 recovered
+    assert evs[0].clip is not None and evs[0].clip.musical_mode is False  # Free Warp dom=10 is NOT Musical Mode
+    assert evs[1].stretch_factor == pytest.approx(frts, abs=1e-6)
+    assert evs[1].pitch_semitones == pytest.approx(1.0, abs=1e-4)
+    assert evs[1].src_offset_frames == pytest.approx(2746157.964551116 / frts, abs=1e-3)
+    assert evs[1].fade_in_sec == pytest.approx(1323.0 / 44100.0, abs=1e-6)
+
+    rpp_path = write_rpp(proj, tmp_path / "out.rpp", catalog=VstCatalog(), include_vst_state=False)
+    rpp_txt = rpp_path.read_text(encoding="utf-8")
+    soffs = [float(x) for x in re.findall(r"SOFFS ([0-9.]+)", rpp_txt)]
+    lengths = [float(x) for x in re.findall(r"LENGTH ([0-9.]+)", rpp_txt)]
+    assert soffs[0] == pytest.approx(0.0, abs=1e-6)
+    assert soffs[1] == pytest.approx(14.456519, abs=1e-5)
+    assert lengths[1] == pytest.approx(1.806184, abs=1e-5)
+    assert re.search(r"PLAYRATE 0\.232154\d* 1 1\.000000 -1 0 0\.0025", rpp_txt)
+
+    # Independent audio bounds audit MUST PASS on valid RPP and FAIL if SOFFS is out-of-bounds
+    ab_ok = audit_rpp_audio_bounds(rpp_path, project=proj)
+    assert ab_ok["status"] == "PASS", ab_ok
+    assert ab_ok["total_audio_items"] == 2 and ab_ok["checked_disk"] == 2
+    assert ab_ok["oob_soffs"] == 0 and ab_ok["oob_end"] == 0
+
+    bad_rpp = tmp_path / "bad_soffs.rpp"
+    bad_rpp.write_text(rpp_txt.replace("SOFFS 14.456519", "SOFFS 62.271156"), encoding="utf-8")
+    ab_bad = audit_rpp_audio_bounds(bad_rpp, project=proj)
+    assert ab_bad["status"] == "FAIL", ab_bad
+    assert ab_bad["oob_soffs"] == 1
+    assert ab_bad["sample_issues"][0]["kind"] == "soffs_past_eof"
+
+    pipe_bad = verify_rpp_pipeline(proj, bad_rpp)
+    assert pipe_bad["converter_status"] == "FAIL"
+    assert pipe_bad["overall_status"] == "FAIL"
+
+
+
 

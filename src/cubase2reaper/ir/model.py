@@ -163,7 +163,7 @@ class AudioClipRef:
     channels: int = 2
     bit_depth: int = 24
     total_frames: int = 0
-    musical_mode: bool = False  # True when Cubase PAudioClip carries PAudioWarpScale (event length/offset in 480-PPQ ticks)
+    musical_mode: bool = False  # True when Cubase PAudioClip is in PPQ time domain (0) with PAudioWarpScale (ticks, not sample frames)
     source_bpm: float = 0.0  # Original clip BPM from PGridDefinition or PAudioWarpScale
     warp_anchors: list[tuple[float, float]] = field(default_factory=list)  # (sample_frame, tick_480ppq)
 
@@ -176,6 +176,8 @@ class AudioEvent:
     src_offset_frames: float = 0.0
     length_ticks: float | None = None  # Non-None for Cubase Musical Mode clips (timeline length in 480-PPQ ticks)
     src_offset_ticks: float | None = None  # Non-None for Cubase Musical Mode clips (source offset in 480-PPQ ticks)
+    stretch_factor: float = 1.0  # Cubase MAudioEvent 'FrtS' (StrF) time-stretch factor (>1 = slower, REAPER PLAYRATE = 1/stretch_factor)
+    pitch_semitones: float = 0.0  # Cubase MAudioEvent 'FtiP' (PitF) real-time transpose in semitones (12 * log2(pitch_factor))
     linear_gain: float = 1.0
     fade_in_sec: float = 0.0
     fade_out_sec: float = 0.0

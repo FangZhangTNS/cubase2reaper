@@ -708,6 +708,72 @@ def _warp_tick_to_sample(clip: AudioClipRef, tick: float) -> float:
     return (tick / DEFAULT_PPQ) * (60.0 / bpm) * sr
 
 
+def _parse_audio_event_attrs(
+    data: bytes,
+    ev_node: ArchNode,
+    clip_node: ArchNode | None,
+    *,
+    is_64bit: bool = False,
+) -> dict[str, Any]:
+    """Parse Cubase MAudioEvent tagged attributes right after PAudioClip / clip ref.
+
+    Observed tags (reversed Steinberg FourCC):
+      - 'FrtS' (StrF, type 0x0004 float64): real-time time-stretch factor (>1 = stretched longer)
+      - 'FtiP' (PitF, type 0x0004 float64): real-time pitch factor (2**(semitones/12))
+      - 'vPFC' (CFPv, type 0x0082 ref): crossfade previous MAudioEvent reference
+      - 'tNFC' (CFNt, type 0x0092 inline): crossfade next inline MAudioEvent node
+    """
+    ref_sz = 8 if is_64bit else 4
+    pos = clip_node.end if clip_node is not None else (ev_node.start + 26 + ref_sz)
+    if pos + 4 > ev_node.end:
+        return {}
+    n_attrs = _u32(data, pos)
+    pos += 4
+    if n_attrs == 0 or n_attrs > 64:
+        return {}
+    attrs: dict[str, Any] = {}
+    for _ in range(n_attrs):
+        if pos + 6 > ev_node.end:
+            break
+        tag = data[pos : pos + 4].decode("latin1")
+        typ = struct.unpack_from(">H", data, pos + 4)[0]
+        pos += 6
+        if typ == 0x0004:
+            if pos + 8 > ev_node.end:
+                break
+            attrs[tag] = struct.unpack_from(">d", data, pos)[0]
+            pos += 8
+        elif typ == 0x0082:
+            if pos + ref_sz > ev_node.end:
+                break
+            attrs[tag] = struct.unpack_from(">Q" if is_64bit else ">I", data, pos)[0]
+            pos += ref_sz
+        elif typ == 0x0092:
+            if pos + 4 + ref_sz > ev_node.end:
+                break
+            obj_sz = struct.unpack_from(">Q" if is_64bit else ">I", data, pos + 4)[0]
+            pos += 4 + ref_sz + obj_sz
+            attrs[tag] = ("inline", obj_sz)
+        elif typ == 0x0001:
+            if pos + 2 > ev_node.end:
+                break
+            attrs[tag] = struct.unpack_from(">h", data, pos)[0]
+            pos += 2
+        elif typ == 0x0002:
+            if pos + 4 > ev_node.end:
+                break
+            attrs[tag] = struct.unpack_from(">i", data, pos)[0]
+            pos += 4
+        elif typ == 0x0003:
+            if pos + 4 > ev_node.end:
+                break
+            attrs[tag] = struct.unpack_from(">f", data, pos)[0]
+            pos += 4
+        else:
+            break
+    return attrs
+
+
 def _parse_audio_clip(
     data: bytes,
     clip_node: ArchNode,
@@ -715,6 +781,22 @@ def _parse_audio_clip(
     audio_index: dict[str, Path] | None = None,
 ) -> AudioClipRef:
     clip_name = _read_first_cstr(data, clip_node)
+    # Explicit PAudioClip time-domain enum right after clip_name\x00[\xef\xbb\xbf]:
+    # 0 = Musical Mode (480-PPQ ticks), 10 (0x0A) = Sample-frame timebase (including Free Warp).
+    clip_time_domain: int | None = None
+    cseg = data[clip_node.start : clip_node.end]
+    first_child_rel = (clip_node.children[0].tag - clip_node.start) if clip_node.children else len(cseg)
+    try:
+        _, name_end = _read_cstr_u32(cseg, 0)
+        if cseg[name_end : name_end + 3] == b"\xef\xbb\xbf":
+            name_end += 3
+        if name_end + 4 <= first_child_rel:
+            dom = _u32(cseg, name_end)
+            if dom in (0, 10):
+                clip_time_domain = dom
+    except ValueError:
+        pass
+
     fn_nodes = [n for n in clip_node.walk() if n.cls == "FNPath"]
     filename, directory = "", ""
     for fn in fn_nodes:
@@ -740,8 +822,21 @@ def _parse_audio_clip(
             sample_rate = float(sr_val)
 
     ws_node = next((n for n in clip_node.walk() if n.cls == "PAudioWarpScale"), None)
-    musical_mode = ws_node is not None
     warp_anchors = _parse_warp_anchors(data, ws_node) if ws_node is not None else []
+    if ws_node is None:
+        musical_mode = False
+    elif clip_time_domain == 10:
+        # Free Warp on a linear/sample-based clip: PAudioWarpScale maps sample -> warped sample, not ticks.
+        musical_mode = False
+    elif clip_time_domain == 0:
+        musical_mode = True
+    else:
+        # Synthetic/legacy fallback: tick-domain anchors have tick/sample << 0.25 (~0.015..0.035),
+        # whereas Free Warp sample-to-sample anchors have ratio ~1.0.
+        if warp_anchors and warp_anchors[-1][0] > 0.0:
+            musical_mode = (warp_anchors[-1][1] / warp_anchors[-1][0]) < 0.25
+        else:
+            musical_mode = True
 
     source_bpm = 0.0
     pg_node = next((n for n in clip_node.walk() if n.cls == "PGridDefinition"), None)
@@ -749,7 +844,7 @@ def _parse_audio_clip(
         bpm_val = struct.unpack_from(">f", data, pg_node.start + 12)[0]
         if math.isfinite(bpm_val) and 10.0 <= bpm_val <= 999.0:
             source_bpm = float(bpm_val)
-    if source_bpm <= 0.0 and len(warp_anchors) >= 2 and sample_rate > 0.0:
+    if musical_mode and source_bpm <= 0.0 and len(warp_anchors) >= 2 and sample_rate > 0.0:
         ds = warp_anchors[-1][0] - warp_anchors[0][0]
         dt = warp_anchors[-1][1] - warp_anchors[0][1]
         if ds > 0.0 and dt > 0.0:
@@ -766,7 +861,7 @@ def _parse_audio_clip(
         total_frames=int(total_frames),
         musical_mode=musical_mode,
         source_bpm=source_bpm,
-        warp_anchors=warp_anchors,
+        warp_anchors=warp_anchors if musical_mode else [],
     )
 
 
@@ -791,7 +886,8 @@ def _decode_audio_event(
     start_tick = sec_to_tick(start_pos) if (is_linear and sec_to_tick is not None) else start_pos
 
     clip: AudioClipRef | None = None
-    clip_node = ev_node.find_first("PAudioClip")
+    # Use direct child PAudioClip only so an inline tNFC child MAudioEvent's clip cannot hijack this event.
+    clip_node = next((c for c in ev_node.children if c.cls == "PAudioClip"), None)
     if clip_node is not None:
         clip = _parse_audio_clip(data, clip_node, project_dir, audio_index=audio_index)
         clip_registry[clip.name] = clip
@@ -801,6 +897,18 @@ def _decode_audio_event(
             ref = struct.unpack_from(">Q" if is_64bit else ">I", data, ev_node.start + 26)[0]
             if ref in clip_by_ref:
                 clip = clip_by_ref[ref]
+
+    ev_attrs = _parse_audio_event_attrs(data, ev_node, clip_node, is_64bit=is_64bit)
+    stretch_factor = 1.0
+    raw_frts = ev_attrs.get("FrtS")
+    if isinstance(raw_frts, float) and math.isfinite(raw_frts) and 0.01 <= raw_frts <= 100.0:
+        stretch_factor = raw_frts
+    pitch_semitones = 0.0
+    raw_ftip = ev_attrs.get("FtiP")
+    if isinstance(raw_ftip, float) and math.isfinite(raw_ftip) and 0.01 <= raw_ftip <= 100.0:
+        cand_st = 12.0 * math.log2(raw_ftip)
+        if abs(cand_st) > 1e-4:
+            pitch_semitones = cand_st
 
     tail_start = max((c.end for c in ev_node.children), default=ev_node.start + 26)
     tail = data[tail_start : ev_node.end]
@@ -831,14 +939,20 @@ def _decode_audio_event(
     src_offset_ticks: float | None = None
     if is_musical_clip and clip is not None:
         length_ticks = float(raw_length)
-        src_offset_ticks = max(0.0, float(raw_src_offset)) if math.isfinite(raw_src_offset) else 0.0
-        src_start_f = _warp_tick_to_sample(clip, src_offset_ticks)
-        src_end_f = _warp_tick_to_sample(clip, src_offset_ticks + length_ticks)
+        eff_off_ticks = max(0.0, float(raw_src_offset) / stretch_factor) if math.isfinite(raw_src_offset) else 0.0
+        eff_len_ticks = float(raw_length) / stretch_factor
+        src_offset_ticks = eff_off_ticks
+        src_start_f = _warp_tick_to_sample(clip, eff_off_ticks)
+        src_end_f = _warp_tick_to_sample(clip, eff_off_ticks + eff_len_ticks)
         length_frames = max(1.0, src_end_f - src_start_f)
         src_offset_frames = max(0.0, src_start_f)
     else:
+        # Non-Musical Mode: raw_length is stretched timeline length in sample frames;
+        # raw_src_offset is also scaled by stretch_factor (FrtS), so unstretched source WAV offset is raw_src_offset / stretch_factor.
         length_frames = float(raw_length)
-        src_offset_frames = max(0.0, float(raw_src_offset)) if math.isfinite(raw_src_offset) else 0.0
+        src_offset_frames = (
+            max(0.0, float(raw_src_offset) / stretch_factor) if math.isfinite(raw_src_offset) else 0.0
+        )
 
     fade_in_sec = 0.0
     fade_out_sec = 0.0
@@ -849,7 +963,7 @@ def _decode_audio_event(
     for fnode in ev_node.children:
         if fnode.cls in ("MFadeIn", "MFadeOut") and fnode.size >= 40:
             # Active MFadeIn/MFadeOut nodes end with 32B: >dddd (fade_len, 0.0, 1.0, curve_0..1)
-            # In Musical Mode clips fade_len is in 480-PPQ ticks; otherwise in audio sample frames.
+            # In Musical Mode clips fade_len is in 480-PPQ ticks; otherwise in timeline audio sample frames.
             val, c0, c1, c2 = struct.unpack_from(">dddd", data, fnode.end - 32)
             if (
                 math.isfinite(val)
@@ -878,6 +992,8 @@ def _decode_audio_event(
         src_offset_frames=src_offset_frames,
         length_ticks=length_ticks,
         src_offset_ticks=src_offset_ticks,
+        stretch_factor=stretch_factor,
+        pitch_semitones=pitch_semitones,
         linear_gain=linear_gain,
         fade_in_sec=fade_in_sec,
         fade_out_sec=fade_out_sec,
@@ -2360,7 +2476,8 @@ def _parse_track_list(
             audio_events: list[AudioEvent] = []
             if list_node is not None:
                 is_linear = _is_linear_list_node(data, list_node)
-                for ev in list_node.find_children("MAudioEvent"):
+                # Walk list_node to include crossfaded MAudioEvents serialized inline inside a predecessor's tNFC attribute.
+                for ev in (n for n in list_node.walk() if n.cls == "MAudioEvent"):
                     aev = _decode_audio_event(
                         data,
                         ev,
@@ -2374,6 +2491,7 @@ def _parse_track_list(
                     )
                     if aev is not None:
                         audio_events.append(aev)
+                audio_events.sort(key=lambda ae: ae.start_tick)
 
             tracks_out.append(
                 Track(

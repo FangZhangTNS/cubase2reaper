@@ -875,6 +875,244 @@ def audit_rpp_vs_reaper_host(
     return report
 
 
+def _unquote_rpp_value(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'", "`"):
+        return s[1:-1]
+    return s
+
+
+def _read_wav_duration_sec(path: Path) -> float | None:
+    """Read WAV duration (PCM, IEEE float, or extensible) from RIFF chunks without loading sample data."""
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(12)
+            if len(hdr) < 12 or hdr[:4] not in (b"RIFF", b"RF64") or hdr[8:12] != b"WAVE":
+                return None
+            sr = ch = bps = 0
+            data_sz = 0
+            ds64_data_sz = 0
+            while True:
+                chdr = fh.read(8)
+                if len(chdr) < 8:
+                    break
+                cid = chdr[:4]
+                csz = struct.unpack_from("<I", chdr, 4)[0]
+                if cid == b"ds64" and csz >= 24:
+                    body = fh.read(csz)
+                    if len(body) >= 16:
+                        ds64_data_sz = struct.unpack_from("<Q", body, 8)[0]
+                elif cid == b"fmt " and csz >= 16:
+                    body = fh.read(csz)
+                    if len(body) >= 16:
+                        _, ch, sr, _, _, bps = struct.unpack_from("<HHIIHH", body, 0)
+                elif cid == b"data":
+                    data_sz = ds64_data_sz if (csz == 0xFFFFFFFF and ds64_data_sz > 0) else csz
+                    if sr and ch and bps:
+                        break
+                    fh.seek(data_sz, 1)
+                else:
+                    fh.seek(csz, 1)
+                if csz & 1:
+                    fh.seek(1, 1)
+            if sr > 0 and ch > 0 and bps > 0 and data_sz > 0:
+                bytes_per_frame = ch * (bps // 8)
+                if bytes_per_frame > 0:
+                    return (data_sz / bytes_per_frame) / sr
+    except OSError:
+        return None
+    return None
+
+
+def audit_rpp_audio_bounds(
+    rpp_path: str | Path,
+    project: ProjectIR | None = None,
+    *,
+    end_tolerance_sec: float = 0.05,
+) -> dict[str, Any]:
+    """Independently audit every non-MIDI audio <ITEM> in an .rpp file against actual source durations."""
+    path = Path(rpp_path)
+    assert path.is_file(), f"RPP file not found: {path}"
+    rpp_dir = path.parent
+
+    # Optional fallback clip durations from ProjectIR (by full path and lowercase basename)
+    ir_dur_by_path: dict[str, float] = {}
+    ir_dur_by_name: dict[str, float] = {}
+    proj_dir: Path | None = None
+    expected_audio_items: int | None = None
+    if project is not None:
+        if project.source_path:
+            p_src = Path(project.source_path)
+            if p_src.parent.is_dir():
+                proj_dir = p_src.parent
+        expected_audio_items = sum(len(tr.audio_events) for tr in project.tracks)
+        for tr in project.tracks:
+            for ev in tr.audio_events:
+                c = ev.clip
+                if c is not None and c.total_frames > 0 and c.sample_rate > 0:
+                    dur = c.total_frames / c.sample_rate
+                    if c.file_path:
+                        ir_dur_by_path[c.file_path.replace("\\", "/").lower()] = dur
+                        ir_dur_by_name[Path(c.file_path).name.lower()] = dur
+
+    wav_cache: dict[str, float | None] = {}
+    stack: list[str] = []
+    track_idx = 0
+    track_name = ""
+    item_idx = 0
+    in_audio_source = False
+
+    cur_pos = 0.0
+    cur_len = 0.0
+    cur_soffs = 0.0
+    cur_playrate = 1.0
+    cur_loop = False
+    cur_name = ""
+    cur_file = ""
+
+    total_audio_items = 0
+    checked_disk = 0
+    checked_ir = 0
+    unchecked = 0
+    oob_soffs = 0
+    oob_end = 0
+    sample_issues: list[dict[str, Any]] = []
+
+    with path.open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            fields = stripped.split()
+            tag = fields[0]
+            parent = stack[-1] if stack else ""
+
+            if tag == "<TRACK" and parent == "REAPER_PROJECT":
+                track_idx += 1
+                track_name = ""
+                item_idx = 0
+            elif parent == "TRACK" and tag == "NAME":
+                track_name = _unquote_rpp_value(stripped[len("NAME") :])
+            elif tag == "<ITEM" and parent == "TRACK":
+                item_idx += 1
+                cur_pos = 0.0
+                cur_len = 0.0
+                cur_soffs = 0.0
+                cur_playrate = 1.0
+                cur_loop = False
+                cur_name = ""
+                cur_file = ""
+                in_audio_source = False
+            elif parent == "ITEM":
+                if tag == "POSITION" and len(fields) >= 2:
+                    cur_pos = float(fields[1])
+                elif tag == "LENGTH" and len(fields) >= 2:
+                    cur_len = float(fields[1])
+                elif tag == "SOFFS" and len(fields) >= 2:
+                    cur_soffs = float(fields[1])
+                elif tag == "PLAYRATE" and len(fields) >= 2:
+                    cur_playrate = float(fields[1])
+                elif tag == "LOOP" and len(fields) >= 2:
+                    cur_loop = int(fields[1]) != 0
+                elif tag == "NAME":
+                    cur_name = _unquote_rpp_value(stripped[len("NAME") :])
+                elif tag == "<SOURCE" and len(fields) >= 2 and fields[1] != "MIDI":
+                    in_audio_source = True
+            elif parent == "SOURCE" and in_audio_source:
+                if tag == "FILE":
+                    cur_file = _unquote_rpp_value(stripped[len("FILE") :])
+                elif tag == ">":
+                    total_audio_items += 1
+                    src_dur: float | None = None
+                    src_basis = "none"
+                    if cur_file:
+                        cands: list[Path] = []
+                        fp = Path(cur_file)
+                        if fp.is_absolute():
+                            cands.append(fp)
+                        else:
+                            cands.append(rpp_dir / fp)
+                            if proj_dir is not None:
+                                cands.append(proj_dir / fp)
+                                cands.append(proj_dir / "Audio" / fp.name)
+                        for cand in cands:
+                            key = str(cand).lower()
+                            if key not in wav_cache:
+                                wav_cache[key] = _read_wav_duration_sec(cand) if cand.is_file() else None
+                            if wav_cache[key] is not None:
+                                src_dur = wav_cache[key]
+                                src_basis = "disk"
+                                break
+                        if src_dur is None:
+                            norm = cur_file.replace("\\", "/").lower()
+                            src_dur = ir_dur_by_path.get(norm) or ir_dur_by_name.get(Path(cur_file).name.lower())
+                            if src_dur is not None:
+                                src_basis = "ir"
+
+                    if src_dur is None or src_dur <= 0.0:
+                        unchecked += 1
+                    else:
+                        if src_basis == "disk":
+                            checked_disk += 1
+                        else:
+                            checked_ir += 1
+                        src_end = cur_soffs + cur_len * cur_playrate
+                        issue_kind: str | None = None
+                        if cur_soffs < -1e-4:
+                            oob_soffs += 1
+                            issue_kind = "negative_soffs"
+                        elif cur_soffs >= src_dur - 1e-4:
+                            oob_soffs += 1
+                            issue_kind = "soffs_past_eof"
+                        elif not cur_loop and src_end > src_dur + end_tolerance_sec:
+                            oob_end += 1
+                            issue_kind = "read_past_eof"
+                        if issue_kind is not None and len(sample_issues) < 20:
+                            sample_issues.append(
+                                {
+                                    "kind": issue_kind,
+                                    "track": track_idx,
+                                    "track_name": track_name,
+                                    "item": item_idx,
+                                    "name": cur_name,
+                                    "file": cur_file,
+                                    "position_sec": round(cur_pos, 6),
+                                    "length_sec": round(cur_len, 6),
+                                    "soffs_sec": round(cur_soffs, 6),
+                                    "playrate": round(cur_playrate, 6),
+                                    "src_end_sec": round(src_end, 6),
+                                    "source_duration_sec": round(src_dur, 6),
+                                    "basis": src_basis,
+                                }
+                            )
+                    in_audio_source = False
+
+            if tag.startswith("<"):
+                stack.append(tag[1:])
+            elif tag == ">":
+                if stack:
+                    stack.pop()
+
+    count_mismatch = (
+        abs(total_audio_items - expected_audio_items)
+        if expected_audio_items is not None
+        else 0
+    )
+    status = "FAIL" if (oob_soffs > 0 or oob_end > 0 or count_mismatch > 0) else "PASS"
+    return {
+        "status": status,
+        "total_audio_items": total_audio_items,
+        "expected_audio_items": expected_audio_items,
+        "count_mismatch": count_mismatch,
+        "checked_disk": checked_disk,
+        "checked_ir": checked_ir,
+        "unchecked": unchecked,
+        "oob_soffs": oob_soffs,
+        "oob_end": oob_end,
+        "sample_issues": sample_issues,
+    }
+
+
 def verify_rpp_pipeline(
     project: ProjectIR,
     rpp_path: str | Path,
@@ -894,6 +1132,7 @@ def verify_rpp_pipeline(
 
     parsed = parse_rpp_midi(rpp_path)
     cpr_vs_rpp = audit_cpr_vs_rpp(project, rpp_path, tick_tolerance=tick_tolerance)
+    audio_bounds = audit_rpp_audio_bounds(rpp_path, project=project)
     tempo_timeline = measure_tempo_timeline_error(
         reference_mid,
         parsed.clock,
@@ -926,8 +1165,8 @@ def verify_rpp_pipeline(
         else (False if reference_kind in ("vendor_demo", "historical") else None)
     )
 
-    # Converter verdict: strictly governed by direct CPR <-> RPP and RPP <-> REAPER host checks
-    converter_statuses = [cpr_vs_rpp["status"]]
+    # Converter verdict: strictly governed by direct CPR <-> RPP, audio bounds, and RPP <-> REAPER host checks
+    converter_statuses = [cpr_vs_rpp["status"], audio_bounds["status"]]
     if host_check is not None:
         converter_statuses.append(host_check["status"])
     if "FAIL" in converter_statuses:
@@ -957,6 +1196,7 @@ def verify_rpp_pipeline(
             "end_qn": round(parsed.end_qn, 6),
         },
         "cpr_vs_rpp": cpr_vs_rpp,
+        "audio_bounds": audio_bounds,
         "rpp_vs_reaper_host": host_check,
         "reference": {
             "path": str(Path(reference_mid).resolve()) if reference_mid else None,

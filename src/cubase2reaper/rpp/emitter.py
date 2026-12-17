@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import os
 import struct
 import uuid
@@ -679,7 +680,7 @@ def _emit_audio_item(
         src_len_sec = ev.length_frames / sr
         if src_len_sec > 0.0 and len_sec > 0.0:
             cand_rate = src_len_sec / len_sec
-            if 0.1 <= cand_rate <= 10.0:
+            if 0.01 <= cand_rate <= 100.0:
                 playrate = cand_rate
         fi_sec = (
             max(0.0, _tick_to_reaper_seconds(project, ev.start_tick + ev.fade_in_ticks) - pos_sec)
@@ -694,6 +695,10 @@ def _emit_audio_item(
     else:
         len_sec = max(0.001, ev.length_frames / sr)
         soffs_sec = max(0.0, ev.src_offset_frames / sr)
+        if ev.stretch_factor > 0.0 and abs(ev.stretch_factor - 1.0) > 1e-6:
+            cand_rate = 1.0 / ev.stretch_factor
+            if 0.01 <= cand_rate <= 100.0:
+                playrate = cand_rate
         fi_sec = ev.fade_in_sec
         fo_sec = ev.fade_out_sec
 
@@ -721,8 +726,10 @@ def _emit_audio_item(
         f"      SOFFS {soffs_sec:.9f}",
         f"      VOLPAN {ev.linear_gain:.6f} 0 1 -1",
     ]
-    if abs(playrate - 1.0) > 1e-4:
-        lines.append(f"      PLAYRATE {playrate:.9f} 1 0 -1 0 0.0025")
+    pitch_st = ev.pitch_semitones if math.isfinite(ev.pitch_semitones) else 0.0
+    if abs(playrate - 1.0) > 1e-4 or abs(pitch_st) > 1e-4:
+        pitch_str = "0" if abs(pitch_st) <= 1e-4 else f"{pitch_st:.6f}"
+        lines.append(f"      PLAYRATE {playrate:.9f} 1 {pitch_str} -1 0 0.0025")
     lines.extend(
         [
             f"      FADEIN {fi_shape} {fi_sec:.6f} 0 1 0 {fi_curv:.4f} 0",
