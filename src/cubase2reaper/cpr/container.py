@@ -372,6 +372,58 @@ def parse_named_record(
             blob = buf[pos : pos + blen]
             return (name, {"_blob_len": blen, "_preview_hex": blob[:32].hex()}), pos + blen
         raise ValueError(f"Unsupported container subtype 0x{subtype:04x} for {name!r}")
+    if rtype == 0x0014:  # owned inline object: lpstr className + u32(0) + u32(objId) + u32(n) + n records
+        cls_name, pos = _read_cstr_u32(buf, pos)
+        if pos + 12 > len(buf):
+            raise ValueError(f"Truncated owned object header for {name!r}")
+        _, obj_id, count = struct.unpack_from(">III", buf, pos)
+        pos += 12
+        if count > 10000:
+            raise ValueError(f"Implausible owned object child count {count} for {name!r}")
+        obj14: dict[str, Any] = {"_class": cls_name, "_obj_id": obj_id}
+        for _ in range(count):
+            (k, v), pos = parse_named_record(buf, pos, max_depth=max_depth, _depth=_depth + 1)
+            obj14[k] = v
+        return (name, obj14), pos
+    if rtype == 0x0015:  # object reference: u32(0) + u32(objId)
+        if pos + 8 > len(buf):
+            raise ValueError(f"Truncated object ref for {name!r}")
+        _, obj_id = struct.unpack_from(">II", buf, pos)
+        return (name, {"_ref_id": obj_id}), pos + 8
+    if rtype == 0x00C9:  # owned-object list: u32(n) + n tagged objects (0x0014 or null 0x0000)
+        n_items, pos = _read_u32_be(buf, pos)
+        if n_items > 10000:
+            raise ValueError(f"Implausible owned-object list size {n_items} for {name!r}")
+        objs: list[Any] = []
+        for _ in range(n_items):
+            if pos + 2 > len(buf):
+                raise ValueError(f"Truncated owned-object list item for {name!r}")
+            tag = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+            if tag == 0:
+                objs.append(None)
+            elif tag == 0x0014:
+                cls_name, pos = _read_cstr_u32(buf, pos)
+                if pos + 12 > len(buf):
+                    raise ValueError(f"Truncated owned-object list entry for {name!r}")
+                _, obj_id, cnt = struct.unpack_from(">III", buf, pos)
+                pos += 12
+                if cnt > 10000:
+                    raise ValueError(f"Implausible owned-object entry count {cnt} for {name!r}")
+                entry: dict[str, Any] = {"_class": cls_name, "_obj_id": obj_id}
+                for _ in range(cnt):
+                    (k, v), pos = parse_named_record(buf, pos, max_depth=max_depth, _depth=_depth + 1)
+                    entry[k] = v
+                objs.append(entry)
+            elif tag == 0x0015:
+                if pos + 8 > len(buf):
+                    raise ValueError(f"Truncated owned-object ref in list for {name!r}")
+                _, obj_id = struct.unpack_from(">II", buf, pos)
+                pos += 8
+                objs.append({"_ref_id": obj_id})
+            else:
+                raise ValueError(f"Unsupported owned-object list tag 0x{tag:04x} for {name!r}")
+        return (name, objs), pos
 
     raise ValueError(f"Unsupported record type 0x{rtype:04x} for {name!r}")
 

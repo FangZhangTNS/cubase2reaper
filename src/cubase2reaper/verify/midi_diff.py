@@ -205,30 +205,28 @@ def compare_midi(
     mismatched = 0
     sample_diffs: list[dict[str, Any]] = []
 
-    # Group notes by (channel, note) before aligning by start so ±1 tick jitter in a chord cannot swap note order
-    ref_groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
-    cand_groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    # Group notes by (channel, note, velocity) before aligning by start so ±1 tick jitter
+    # between overlapping tracks with identical (ch, note) but different velocities cannot swap order.
+    ref_groups: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
+    cand_groups: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
     for rn in ref.notes:
-        ref_groups.setdefault((rn["channel"], rn["note"]), []).append(rn)
+        ref_groups.setdefault((rn["channel"], rn["note"], rn["velocity"]), []).append(rn)
     for cn in cand.notes:
-        cand_groups.setdefault((cn["channel"], cn["note"]), []).append(cn)
+        cand_groups.setdefault((cn["channel"], cn["note"], cn["velocity"]), []).append(cn)
 
     for key in sorted(set(ref_groups.keys()) | set(cand_groups.keys())):
-        rlist = sorted(ref_groups.get(key, []), key=lambda e: (e["start"], e["duration"], e["velocity"]))
-        clist = sorted(cand_groups.get(key, []), key=lambda e: (e["start"], e["duration"], e["velocity"]))
+        rlist = sorted(ref_groups.get(key, []), key=lambda e: (e["start"], e["duration"]))
+        clist = sorted(cand_groups.get(key, []), key=lambda e: (e["start"], e["duration"]))
         n_min = min(len(rlist), len(clist))
         for i in range(n_min):
             rn = rlist[i]
             cn = clist[i]
             d_start = abs(rn["start"] - cn["start"])
+            d_end = abs((rn["start"] + rn["duration"]) - (cn["start"] + cn["duration"]))
             d_dur = abs(rn["duration"] - cn["duration"])
             max_start_delta = max(max_start_delta, d_start)
             max_dur_delta = max(max_dur_delta, d_dur)
-            if (
-                rn["velocity"] == cn["velocity"]
-                and d_start <= tick_tolerance
-                and d_dur <= tick_tolerance
-            ):
+            if d_start <= tick_tolerance and d_end <= tick_tolerance:
                 matched += 1
             else:
                 mismatched += 1
@@ -247,22 +245,23 @@ def compare_midi(
     ) -> bool:
         if len(r_evs) != len(c_evs):
             return False
-        rg: dict[tuple[int, ...], list[dict[str, Any]]] = {}
-        cg: dict[tuple[int, ...], list[dict[str, Any]]] = {}
+        full_keys = group_keys + (val_key,)
+        rg: dict[tuple[int, ...], list[int]] = {}
+        cg: dict[tuple[int, ...], list[int]] = {}
         for ev in r_evs:
-            rg.setdefault(tuple(ev[k] for k in group_keys), []).append(ev)
+            rg.setdefault(tuple(ev[k] for k in full_keys), []).append(ev["tick"])
         for ev in c_evs:
-            cg.setdefault(tuple(ev[k] for k in group_keys), []).append(ev)
+            cg.setdefault(tuple(ev[k] for k in full_keys), []).append(ev["tick"])
         if rg.keys() != cg.keys():
             return False
         for gk, rl in rg.items():
             cl = cg[gk]
             if len(rl) != len(cl):
                 return False
-            rl_s = sorted(rl, key=lambda e: (e["tick"], e[val_key]))
-            cl_s = sorted(cl, key=lambda e: (e["tick"], e[val_key]))
-            for re_i, ce_i in zip(rl_s, cl_s):
-                if re_i[val_key] != ce_i[val_key] or abs(re_i["tick"] - ce_i["tick"]) > tick_tolerance:
+            rl.sort()
+            cl.sort()
+            for rt, ct in zip(rl, cl):
+                if abs(rt - ct) > tick_tolerance:
                     return False
         return True
 

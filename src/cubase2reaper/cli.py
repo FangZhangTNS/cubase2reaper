@@ -48,7 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--export-mid", type=Path, default=None, help="Also export parsed MIDI to SMF (.mid)")
     p_conv.add_argument("--no-report", action="store_true", help="Skip writing .report.json and .report.md")
     p_conv.add_argument("--vst-cache", type=Path, default=DEFAULT_REAPER_VST_INI, help="Path to REAPER reaper-vstplugins64.ini")
-    p_conv.add_argument("--no-vst-state", action="store_true", help="Mount VST3 plugins without embedding binary state chunks")
+    p_conv.add_argument("--plugin-map", type=Path, default=None, help="Optional YAML/JSON plugin GUID/name remap file")
+    p_conv.add_argument("--relative-audio", action="store_true", help="Emit relative audio paths when audio resides under output .rpp directory")
+    p_conv.add_argument("--no-vst-state", action="store_true", help="Mount VST3/VST2 plugins without embedding binary state chunks")
 
     # batch
     p_bat = sub.add_parser("batch", help="Batch convert a directory tree of .cpr projects offline")
@@ -58,7 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--skip-existing", action="store_true", help="Skip .cpr when newer .rpp already exists")
     p_bat.add_argument("-j", "--jobs", type=int, default=4, help="Parallel worker processes (default: 4)")
     p_bat.add_argument("--vst-cache", type=Path, default=DEFAULT_REAPER_VST_INI)
-    p_bat.add_argument("--no-vst-state", action="store_true", help="Skip embedding VST3 binary state blobs")
+    p_bat.add_argument("--plugin-map", type=Path, default=None, help="Optional YAML/JSON plugin GUID/name remap file")
+    p_bat.add_argument("--relative-audio", action="store_true", help="Emit relative audio paths when audio resides under output .rpp directory")
+    p_bat.add_argument("--no-vst-state", action="store_true", help="Skip embedding VST3/VST2 binary state blobs")
     p_bat.add_argument("--no-report", action="store_true", help="Skip per-file .report.json/.md")
     p_bat.add_argument("--dry-run", action="store_true", help="Parse and emit in memory without writing .rpp files")
 
@@ -119,9 +123,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "convert":
         project = parse_cpr(args.cpr)
-        catalog = VstCatalog.load_default(vst_ini=args.vst_cache)
+        catalog = VstCatalog.load_default(vst_ini=args.vst_cache, plugin_map=args.plugin_map)
         out_rpp = args.out if args.out is not None else args.cpr.with_suffix(".rpp")
-        written_rpp = write_rpp(project, out_rpp, catalog=catalog, include_vst_state=not args.no_vst_state)
+        written_rpp = write_rpp(
+            project,
+            out_rpp,
+            catalog=catalog,
+            include_vst_state=not args.no_vst_state,
+            relative_audio=args.relative_audio,
+        )
         report = build_conversion_report(project, written_rpp, catalog=catalog)
         if not args.no_report:
             jpath, mpath = write_conversion_reports(project, written_rpp, catalog=catalog)
@@ -143,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
             include_vst_state=not args.no_vst_state,
             write_reports=not args.no_report,
             vst_cache=args.vst_cache,
+            plugin_map=args.plugin_map,
+            relative_audio=args.relative_audio,
             dry_run=args.dry_run,
         )
         # Print compact summary to stdout (omitting verbose per-item array when huge)

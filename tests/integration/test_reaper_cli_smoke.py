@@ -20,6 +20,7 @@ from cubase2reaper.ir.model import (
     MidiNote,
     MidiPart,
     ProjectIR,
+    SendRoute,
     TempoPoint,
     TimeSigPoint,
     Track,
@@ -202,6 +203,47 @@ def test_reaper_single_session_full_verification(tmp_path: Path) -> None:
     ramp_rpp = write_rpp(proj_ramp, tmp_path / "ramp.rpp", include_vst_state=False)
     ramp_ref_mid = export_ir_to_midi(proj_ramp, tmp_path / "ramp.ir.mid")
 
+    # Job 5: Live REAPER routing, send automation, sidechain, dual pan, phase invert, and pre-FX gain verification
+    proj_mix = ProjectIR(
+        name="mix_live",
+        source_path="mix.cpr",
+        sample_rate=sr,
+        master_volume_db=-3.0,
+        tracks=[
+            Track(
+                name="Vox",
+                kind="audio",
+                pan_mode=6,
+                dual_pan_l=-0.6,
+                dual_pan_r=0.4,
+                phase_invert=True,
+                input_gain_db=3.0,
+                main_send=False,
+                sends=[
+                    SendRoute(dest_name="VoxGroup", level_db=0.0, enabled=True, src_chan=0, dst_chan=0, midi_flags=31, dest_track_index=1),
+                    SendRoute(dest_name="FXReverb", level_db=-6.0, enabled=True, src_chan=0, dst_chan=0, midi_flags=0, dest_track_index=2, slot_index=1),
+                    SendRoute(dest_name="BassSC", level_db=0.0, enabled=True, src_chan=0, dst_chan=2, midi_flags=31, dest_track_index=3, is_sidechain=True),
+                ],
+                automations=[
+                    AutomationLane(
+                        param_type="send_level",
+                        plugin_slot_index=1,
+                        points=[AutomationPoint(0.0, 0.57), AutomationPoint(480.0, 0.789)],
+                    ),
+                    AutomationLane(
+                        param_type="send_mute",
+                        plugin_slot_index=1,
+                        points=[AutomationPoint(0.0, 1.0), AutomationPoint(480.0, 0.0)],
+                    ),
+                ],
+            ),
+            Track(name="VoxGroup", kind="group"),
+            Track(name="FXReverb", kind="fx"),
+            Track(name="BassSC", kind="audio", num_channels=4),
+        ],
+    )
+    mix_rpp = write_rpp(proj_mix, tmp_path / "mix.rpp", include_vst_state=False)
+
     jobs: list[dict[str, object]] = [
         {
             "rpp": smoke_rpp,
@@ -229,6 +271,11 @@ def test_reaper_single_session_full_verification(tmp_path: Path) -> None:
             "rpp": ramp_rpp,
             "out_json": tmp_path / "ramp.audit.json",
             "out_mid": tmp_path / "ramp.reaper.mid",
+            "no_vst": True,
+        },
+        {
+            "rpp": mix_rpp,
+            "out_json": tmp_path / "mix.audit.json",
             "no_vst": True,
         },
     ]
@@ -302,9 +349,24 @@ def test_reaper_single_session_full_verification(tmp_path: Path) -> None:
     ]
     assert [e["tick"] for e in cm_ramp.tempo_events] == [0, 480]
 
-    # Verify Optional Job 5: Complex multi-VST project 100% VST3 load + exact MIDI SHA-256
+    # Verify Job 5: Live REAPER Group routing, sidechain NCHAN=4 + dst_chan=2, send envelopes, Dual Pan, Phase Invert, Pre-FX gain
+    j_mix = session["jobs"][4]["audit"]
+    t_vox, t_grp, t_fx, t_sc = j_mix["tracks"]
+    assert t_vox["mainsend"] is False
+    assert t_vox["panmode"] == 6
+    assert t_vox["phase_invert"] is True
+    vox_env_names = {e["name"] for e in t_vox["envelopes"]}
+    assert "Volume (Pre-FX)" in vox_env_names
+    assert "Send Volume" in vox_env_names
+    assert "Send Mute" in vox_env_names
+    assert len(t_grp["receives"]) == 1 and t_grp["receives"][0]["src_idx"] == 0
+    assert len(t_fx["receives"]) == 1 and t_fx["receives"][0]["src_idx"] == 0
+    assert t_sc["nchan"] == 4
+    assert len(t_sc["receives"]) == 1 and t_sc["receives"][0]["dst_chan"] == 2
+
+    # Verify Optional Job 6: Complex multi-VST project 100% VST3 load + exact MIDI SHA-256
     if local_vst_ir_mid is not None and local_vst_staged_rpp is not None:
-        j_vst = session["jobs"][4]
+        j_vst = session["jobs"][5]
         vst_rep = compare_midi(local_vst_ir_mid, Path(j_vst["exported_mid"]))
         assert vst_rep.status == "PASS" and vst_rep.exact_hash_match is True
         lines = local_vst_staged_rpp.read_text(encoding="utf-8", errors="replace").splitlines()

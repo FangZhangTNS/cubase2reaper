@@ -331,6 +331,57 @@ def _run_reaper_process(
         return -1, "", True
 
 
+def _strip_missing_audio_sources(rpp_text: str, base_dir: Path) -> str:
+    """Replace missing audio <SOURCE ... FILE "..."> blocks with <SOURCE EMPTY> in staged RPPs.
+
+    Prevents REAPER's modal 'Replace Missing File' dialog from hanging unattended headless
+    multi-project sessions when an imported project references audio files from another machine.
+    Existing files are left completely untouched.
+    """
+    lines = rpp_text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+        if s.startswith("<SOURCE ") and not s.startswith("<SOURCE MIDI") and not s.startswith("<SOURCE EMPTY"):
+            # Collect full <SOURCE ...> block
+            block = [lines[i]]
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                sj = lines[j].strip()
+                block.append(lines[j])
+                if sj.startswith("<"):
+                    depth += 1
+                elif sj == ">":
+                    depth -= 1
+                j += 1
+            missing = False
+            for bl in block[1:-1]:
+                bs = bl.strip()
+                if bs.startswith("FILE "):
+                    raw_f = bs[5:].strip().strip('"').strip("'")
+                    if raw_f:
+                        fp = Path(raw_f)
+                        if not fp.is_absolute():
+                            fp = base_dir / fp
+                        if not fp.is_file():
+                            missing = True
+                    break
+            if missing:
+                indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+                out.append(f"{indent}<SOURCE EMPTY")
+                out.append(f"{indent}>")
+            else:
+                out.extend(block)
+            i = j
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out) + "\n"
+
+
 def _strip_rpp_fxchains(rpp_text: str) -> str:
     """Remove <FXCHAIN ...> and <MASTERFXLIST ...> blocks from a staged RPP for fast zero-plugin mode.
 
@@ -607,6 +658,7 @@ def run_reaper_session(
         staged.parent.mkdir(parents=True, exist_ok=True)
 
         text = src.read_text(encoding="utf-8", errors="replace")
+        text = _strip_missing_audio_sources(text, base_dir=src.parent)
         if no_vst:
             text = _strip_rpp_fxchains(text)
         if out_wav is not None:

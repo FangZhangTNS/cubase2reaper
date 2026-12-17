@@ -41,7 +41,9 @@ def _convert_one_worker(task: dict[str, Any]) -> dict[str, Any]:
     skip_existing = bool(task["skip_existing"])
     write_reports = bool(task["write_reports"])
     include_vst_state = bool(task["include_vst_state"])
+    relative_audio = bool(task.get("relative_audio", False))
     vst_ini = Path(task["vst_ini"]) if task.get("vst_ini") else None
+    plugin_map = Path(task["plugin_map"]) if task.get("plugin_map") else None
 
     if not dry_run and skip_existing and out_rpp.is_file():
         if out_rpp.stat().st_mtime >= cpr_path.stat().st_mtime:
@@ -55,12 +57,18 @@ def _convert_one_worker(task: dict[str, Any]) -> dict[str, Any]:
             )
 
     try:
-        cat = VstCatalog.load_default(vst_ini=vst_ini)
+        cat = VstCatalog.load_default(vst_ini=vst_ini, plugin_map=plugin_map)
         proj = parse_cpr(cpr_path)
         if dry_run:
             _ = emit_rpp(proj, catalog=cat, include_vst_state=include_vst_state)
         else:
-            write_rpp(proj, out_rpp, catalog=cat, include_vst_state=include_vst_state)
+            write_rpp(
+                proj,
+                out_rpp,
+                catalog=cat,
+                include_vst_state=include_vst_state,
+                relative_audio=relative_audio,
+            )
             if write_reports:
                 write_conversion_reports(proj, out_rpp, catalog=cat)
 
@@ -116,6 +124,8 @@ def batch_convert(
     include_vst_state: bool = True,
     write_reports: bool = True,
     vst_cache: Path | None = DEFAULT_REAPER_VST_INI,
+    plugin_map: Path | None = None,
+    relative_audio: bool = False,
     dry_run: bool = False,
     summary_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -143,7 +153,9 @@ def batch_convert(
                 "skip_existing": skip_existing,
                 "write_reports": write_reports,
                 "include_vst_state": include_vst_state,
+                "relative_audio": relative_audio,
                 "vst_ini": str(vst_cache) if vst_cache else None,
+                "plugin_map": str(plugin_map) if plugin_map else None,
             }
         )
 

@@ -22,11 +22,13 @@ from cubase2reaper.ir.model import (
     AutomationLane,
     AutomationPoint,
     Marker,
+    MidiAftertouch,
     MidiCC,
     MidiNote,
     MidiPart,
     MidiPitchBend,
     MidiProgramChange,
+    MidiSysEx,
     PluginInstance,
     ProjectIR,
     SendRoute,
@@ -36,6 +38,7 @@ from cubase2reaper.ir.model import (
 )
 
 DEFAULT_PPQ = 480
+CUBASE_VST_PARAM_BASE = 0x1068  # 4200: Cubase VST3 automation tail_pid = 4200 + Vst::ParamID
 # Localized Cubase system I/O bus folder names (EN, ZH-CN, DE, JA) skipped as non-musical buses
 SYSTEM_FOLDER_NAMES = {
     "Input/Output Channels",
@@ -43,6 +46,14 @@ SYSTEM_FOLDER_NAMES = {
     "\u8f93\u5165/\u8f93\u51fa",
     "Eingangs-/Ausgangskan\u00e4le",
     "\u5165\u51fa\u529b\u30c1\u30e3\u30f3\u30cd\u30eb",
+}
+# Localized Cubase VST Instrument Rack folder names (plugins live in Devices -> Synth Rack)
+VST_RACK_FOLDER_NAMES = {
+    "VST Instruments",
+    "VST-Instrumente",
+    "\u673a\u67b6\u4e50\u5668",
+    "VST \u4e50\u5668",
+    "VST \u30a4\u30f3\u30b9\u30c8\u30a5\u30eb\u30e1\u30f3\u30c8",
 }
 
 # Built-in Cubase channel-strip / plumbing plugin names & GUIDs excluded from user VST3 FX chains
@@ -69,11 +80,52 @@ STOCK_CHANNEL_STRIP_NAMES = {
 STOCK_CHANNEL_STRIP_GUIDS = {
     "297BA567D83144E1AE921DEF07B41156",  # Cubase built-in Channel EQ
     "D56B9C6CA4F946018EED73EB83A74B58",  # Cubase Input Filter
+    "44E1149EDB3E4387BDD827FEA3A39EE7",  # Cubase Standard Panner
+    "A3CA1186A3A241FEA552717108932238",  # Cubase SurroundPan V2
+    "56535453506132737572726F756E6470",  # Cubase SurroundPan
+    "4A18B5A88A6B44D4B78F6E2FCC4746A2",  # Cubase DownmixPan
 }
 
 
 def _u32(buf: bytes, pos: int) -> int:
     return struct.unpack_from(">I", buf, pos)[0]
+
+
+def _cubase_value_to_linear(val: float) -> float:
+    """Exact Cubase fader taper (calibrated < 1e-6 dB against 700+ Value<->AnchorValue pairs).
+
+    Knots: 32767 -> 2.0 (+6.02 dB), 25856 -> 1.0 (0 dB), 18688 -> 0.5 (-6.02 dB), 0 -> 0.0 (-inf).
+    """
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    if val >= 25856.0:
+        return min(4.0, 1.0 + (val - 25856.0) / 6911.0)
+    if val >= 18688.0:
+        return 0.5 + (val - 18688.0) / 14336.0
+    return 0.5 * ((val / 18688.0) ** 2.0)
+
+
+def _cubase_value_to_db(val: float) -> float:
+    lin = _cubase_value_to_linear(val)
+    if lin <= 1e-7:
+        return -144.0
+    return 20.0 * math.log10(lin)
+
+
+def _decode_cubase_volume_dict(v: dict[str, Any]) -> float | None:
+    """Decode Cubase Volume{Value, AnchorValue} dict to dB, handling Cubase 5 AnchorValue==0 quirk."""
+    anchor = v.get("AnchorValue")
+    raw_v = v.get("Value")
+    if isinstance(raw_v, (int, float)) and raw_v <= 0.0:
+        return -144.0
+    if isinstance(anchor, (int, float)) and math.isfinite(anchor) and -144.0 <= anchor <= 24.0:
+        # Cubase 5 leaves AnchorValue == 0.0 even when fader Value != 25856 (0 dB)
+        if abs(anchor) < 1e-4 and isinstance(raw_v, (int, float)) and raw_v > 10.0 and abs(raw_v - 25856.0) > 1.0:
+            return _cubase_value_to_db(float(raw_v))
+        return float(anchor)
+    if isinstance(raw_v, (int, float)) and raw_v > 10.0:
+        return _cubase_value_to_db(float(raw_v))
+    return None
 
 
 def _read_first_cstr(data: bytes, node: ArchNode) -> str:
@@ -98,6 +150,7 @@ def _parse_tempo_track(data: bytes, nodes: list[ArchNode]) -> list[TempoPoint]:
         # Cubase stores cnt entries at 22-byte stride starting at offset 4:
         #   >f seconds_per_beat, >d time_sec, >d tick_480ppq, >H curve (0=step, 1=linear ramp)
         if len(seg) >= 4 + 22:
+            parsed_cnt = 0
             for i in range(cnt):
                 off = 4 + i * 22
                 if off + 22 > len(seg):
@@ -111,8 +164,16 @@ def _parse_tempo_track(data: bytes, nodes: list[ArchNode]) -> list[TempoPoint]:
                             linear=(curve_i == 1),
                         )
                     )
+                    parsed_cnt += 1
                 else:
                     break
+            # Check Cubase Fixed ("Rehearsal") Tempo mode directly after the cnt * 22B table:
+            # f32_be fixedModeBPM + u16_be modeFlag (1 = Fixed Tempo overrides inactive tempo track points).
+            tail_off = 4 + parsed_cnt * 22
+            if parsed_cnt == cnt and tail_off + 6 <= len(seg):
+                fixed_bpm, mode_flag = struct.unpack_from(">fH", seg, tail_off)
+                if mode_flag == 1 and math.isfinite(fixed_bpm) and 10.0 <= fixed_bpm <= 999.0:
+                    return [TempoPoint(tick=0.0, bpm=float(fixed_bpm), linear=False)]
         else:
             # Compact single-entry fallback for minimal synthetic fixtures (<26 bytes)
             spb = struct.unpack_from(">f", seg, 4)[0]
@@ -294,6 +355,8 @@ def _decode_midi_part(
     ccs: list[MidiCC] = []
     pbs: list[MidiPitchBend] = []
     pcs: list[MidiProgramChange] = []
+    ats: list[MidiAftertouch] = []
+    sysexs: list[MidiSysEx] = []
 
     for ei in range(ev_cnt):
         if pos >= len(b):
@@ -408,14 +471,24 @@ def _decode_midi_part(
             if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
                 ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
                 pcs.append(MidiProgramChange(tick=ev_tick, channel=ch, program=d1 & 0x7F, muted=is_muted))
-        elif ev_type in (0xA0, 0xD0):
-            pass
+        elif ev_type == 0xD0:
+            if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
+                ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
+                ats.append(MidiAftertouch(tick=ev_tick, channel=ch, value=d1 & 0x7F, pitch=None, muted=is_muted))
+        elif ev_type == 0xA0:
+            if math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
+                ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
+                ats.append(MidiAftertouch(tick=ev_tick, channel=ch, value=d2 & 0x7F, pitch=d1 & 0x7F, muted=is_muted))
         elif ev_type == 0xF0:
             # SysEx payload: u32_be len1 + u32_be len2 + <len2 raw SysEx bytes>
             if pos + 8 > len(b):
                 break
             sysex_len = _u32(b, pos + 4)
+            raw_sx = b[pos + 8 : pos + 8 + sysex_len]
             pos += 8 + sysex_len
+            if raw_sx and math.isfinite(abs_pos) and part_pos - tol <= abs_pos <= part_end + tol:
+                ev_tick = sec_to_tick(abs_pos) if (is_linear and sec_to_tick is not None) else abs_pos
+                sysexs.append(MidiSysEx(tick=ev_tick, data=raw_sx, muted=is_muted))
         else:
             warnings.append(f"MIDI part '{part_name}' stopped at unknown MIDI status 0x{status:02x} (event {ei})")
             break
@@ -438,6 +511,8 @@ def _decode_midi_part(
         ccs=ccs,
         pitch_bends=pbs,
         program_changes=pcs,
+        aftertouches=ats,
+        sysex_events=sysexs,
         muted=part_muted,
     )
 
@@ -465,7 +540,12 @@ def _parse_fnpath(data: bytes, fn_node: ArchNode) -> tuple[str, str]:
     return filename, directory
 
 
-def _resolve_audio_file(filename: str, directory: str, project_dir: Path) -> str:
+def _resolve_audio_file(
+    filename: str,
+    directory: str,
+    project_dir: Path,
+    audio_index: dict[str, Path] | None = None,
+) -> str:
     if directory and filename:
         cand = Path(directory) / filename
         if cand.is_file():
@@ -475,13 +555,41 @@ def _resolve_audio_file(filename: str, directory: str, project_dir: Path) -> str
             cand = (project_dir / sub / filename) if sub else (project_dir / filename)
             if cand.is_file():
                 return str(cand)
+        if audio_index is not None:
+            hit = audio_index.get(filename.lower())
+            if hit is not None and hit.is_file():
+                return str(hit)
         if directory:
             return str(Path(directory) / filename)
         return str(project_dir / "Audio" / filename)
     return ""
 
 
-def _parse_audio_clip(data: bytes, clip_node: ArchNode, project_dir: Path) -> AudioClipRef:
+def _build_local_audio_index(project_dir: Path) -> dict[str, Path]:
+    """Build a case-insensitive filename index of audio files under `project_dir` (for relocated projects)."""
+    exts = {".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".m4a", ".w64", ".caf"}
+    idx: dict[str, Path] = {}
+    if not project_dir.is_dir():
+        return idx
+    try:
+        for p in project_dir.rglob("*"):
+            if "__MACOSX" in p.parts or p.name.startswith("._"):
+                continue
+            if p.is_file() and p.suffix.lower() in exts:
+                key = p.name.lower()
+                if key not in idx:
+                    idx[key] = p
+    except OSError:
+        pass
+    return idx
+
+
+def _parse_audio_clip(
+    data: bytes,
+    clip_node: ArchNode,
+    project_dir: Path,
+    audio_index: dict[str, Path] | None = None,
+) -> AudioClipRef:
     clip_name = _read_first_cstr(data, clip_node)
     fn_nodes = [n for n in clip_node.walk() if n.cls == "FNPath"]
     filename, directory = "", ""
@@ -491,7 +599,7 @@ def _parse_audio_clip(data: bytes, clip_node: ArchNode, project_dir: Path) -> Au
             filename, directory = f, d
             break
 
-    file_path = _resolve_audio_file(filename, directory, project_dir)
+    file_path = _resolve_audio_file(filename, directory, project_dir, audio_index=audio_index)
     sample_rate = 48000.0
     channels = 2
     bit_depth = 24
@@ -526,6 +634,7 @@ def _decode_audio_event(
     is_64bit: bool = False,
     is_linear: bool = False,
     sec_to_tick: Callable[[float], float] | None = None,
+    audio_index: dict[str, Path] | None = None,
 ) -> AudioEvent | None:
     if ev_node.size < 26:
         return None
@@ -539,7 +648,7 @@ def _decode_audio_event(
     clip: AudioClipRef | None = None
     clip_node = ev_node.find_first("PAudioClip")
     if clip_node is not None:
-        clip = _parse_audio_clip(data, clip_node, project_dir)
+        clip = _parse_audio_clip(data, clip_node, project_dir, audio_index=audio_index)
         clip_registry[clip.name] = clip
     elif clip_by_ref:
         ref_sz = 8 if is_64bit else 4
@@ -573,6 +682,8 @@ def _decode_audio_event(
 
     fade_in_sec = 0.0
     fade_out_sec = 0.0
+    fade_in_curve = 0.5
+    fade_out_curve = 0.5
     sr = clip.sample_rate if clip and clip.sample_rate > 0 else 48000.0
     for fnode in ev_node.children:
         if fnode.cls in ("MFadeIn", "MFadeOut") and fnode.size >= 40:
@@ -587,8 +698,10 @@ def _decode_audio_event(
             ):
                 if fnode.cls == "MFadeIn":
                     fade_in_sec = val / sr
+                    fade_in_curve = float(c2)
                 else:
                     fade_out_sec = val / sr
+                    fade_out_curve = float(c2)
 
     return AudioEvent(
         name=ev_name,
@@ -598,6 +711,8 @@ def _decode_audio_event(
         linear_gain=linear_gain,
         fade_in_sec=fade_in_sec,
         fade_out_sec=fade_out_sec,
+        fade_in_curve=fade_in_curve,
+        fade_out_curve=fade_out_curve,
         clip=clip,
         muted=ev_muted,
     )
@@ -614,33 +729,37 @@ def _extract_plugins_from_blob(seg: bytes, track_is_instrument: bool = False) ->
     act_pat = struct.pack(">I", 7) + b"Active\x00"
     ins_pat = struct.pack(">I", 13) + b"InsertFolder\x00"
     rt_pat = struct.pack(">I", 10) + b"RuntimeID\x00"
+    slot_type_pat = struct.pack(">I", 9) + b"SlotType\x00"
+    id_str_pat = struct.pack(">I", 9) + b"IDString\x00"
+    sc_bus_pat = struct.pack(">I", 19) + b"Sidechain Bus Id 0\x00"
 
-    # Detect bypassed InsertFolder ranges ([ins_idx, ins_end)) so channel-level "Bypass Inserts"
-    # marks insert FX plugins bypassed without affecting the track's instrument synth outside InsertFolder.
-    bypassed_insert_ranges: list[tuple[int, int]] = []
+    # Track InsertFolder ranges ([ins_idx, ins_end)) for both channel-level bypass and 1-based slot indexing.
+    insert_ranges: list[tuple[int, int, bool]] = []
     ins_pos = 0
     while True:
         ins_idx = seg.find(ins_pat, ins_pos)
         if ins_idx < 0:
             break
         ins_pos = ins_idx + len(ins_pat)
+        is_bypassed = False
         bi = seg.find(byp_pat, ins_idx, min(len(seg), ins_idx + 128))
         if bi >= 0:
             try:
                 (_, bval), _ = parse_named_record(seg, bi, max_depth=2)
-                if bool(bval):
-                    ends = [
-                        p
-                        for kw in (
-                            struct.pack(">I", 11) + b"SendFolder\x00",
-                            b"SummingMode\x00",
-                            ins_pat,
-                        )
-                        if (p := seg.find(kw, ins_pos)) > ins_idx
-                    ]
-                    bypassed_insert_ranges.append((ins_idx, min(ends) if ends else len(seg)))
+                is_bypassed = bool(bval)
             except ValueError:
                 pass
+        ends = [
+            p
+            for kw in (
+                struct.pack(">I", 11) + b"SendFolder\x00",
+                b"SummingMode\x00",
+                ins_pat,
+            )
+            if (p := seg.find(kw, ins_pos)) > ins_idx
+        ]
+        insert_ranges.append((ins_idx, min(ends) if ends else len(seg), is_bypassed))
+    bypassed_insert_ranges = [(lo, hi) for lo, hi, byp in insert_ranges if byp]
 
     plugins: list[PluginInstance] = []
     seen_rt_keys: set[tuple[str, int]] = set()
@@ -730,6 +849,24 @@ def _extract_plugins_from_blob(seg: bytes, track_is_instrument: bool = False) ->
             if nxt_b > ctrl_end:
                 slot_tail_end = nxt_b
         slot_tail = scope[ctrl_end:slot_tail_end]
+        id_string = ""
+        idi = slot_tail.find(id_str_pat)
+        if idi >= 0:
+            try:
+                (_, idv), _ = parse_named_record(slot_tail, idi, max_depth=2)
+                if isinstance(idv, str) and idv.strip():
+                    id_string = idv.strip()
+            except ValueError:
+                pass
+        sidechain_bus_uid: int | None = None
+        sci = scope.find(sc_bus_pat, 0, min(len(scope), max(4096, comp_end + 512)))
+        if sci >= 0:
+            try:
+                (_, scv), _ = parse_named_record(scope, sci, max_depth=2)
+                if isinstance(scv, int) and scv > 0:
+                    sidechain_bus_uid = scv
+            except ValueError:
+                pass
         aci = slot_tail.find(act_pat)
         if aci >= 0:
             try:
@@ -776,6 +913,14 @@ def _extract_plugins_from_blob(seg: bytes, track_is_instrument: bool = False) ->
                 continue
             seen_state_keys.add(state_key)
 
+        # Compute 1-based Insert slot index (number of SlotType terminators preceding this slot in InsertFolder + 1)
+        slot_index: int | None = None
+        if not is_synth_slot:
+            for lo, hi, _ in insert_ranges:
+                if lo <= idx < hi:
+                    slot_index = seg.count(slot_type_pat, lo, idx) + 1
+                    break
+
         plugins.append(
             PluginInstance(
                 name=pname or guid[:12],
@@ -784,24 +929,29 @@ def _extract_plugins_from_blob(seg: bytes, track_is_instrument: bool = False) ->
                 bypass=bypass,
                 component_state=comp_state,
                 controller_state=ctrl_state,
+                slot_index=slot_index,
+                id_string=id_string,
+                sidechain_bus_uid=sidechain_bus_uid,
             )
         )
     if track_is_instrument and plugins and not any(p.is_instrument for p in plugins):
         plugins[-1].is_instrument = True
+        plugins[-1].slot_index = None
     return plugins
 
 
 def _extract_sends_from_blob(
     seg: bytes,
     bus_uid_to_name: dict[int, str] | None = None,
+    sidechain_uid_to_dest: dict[int, str] | None = None,
 ) -> list[SendRoute]:
-    """Extract active mixer sends (destination name + level dB + pre/post) from a channel node."""
+    """Extract active mixer sends (FX/Group buses + VST3 sidechain targets) from a channel node."""
     sends: list[SendRoute] = []
     seen_rt: set[int] = set()
     seen_legacy: set[tuple[str, float, bool]] = set()
 
-    # 1. Modern Cubase SendFolder -> Slot array (Output.Value maps to FX/Group channel Bus UID)
-    if bus_uid_to_name:
+    # 1. Modern Cubase SendFolder -> Slot array (Output.Value maps to FX/Group Bus UID or Sidechain Bus Id 0)
+    if bus_uid_to_name or sidechain_uid_to_dest:
         sf_pat = struct.pack(">I", 11) + b"SendFolder\x00"
         slot_pat = struct.pack(">I", 5) + b"Slot\x00"
         byp_pat = struct.pack(">I", 7) + b"Bypass\x00"
@@ -831,7 +981,7 @@ def _extract_sends_from_blob(
                 continue
             if not isinstance(slots, list):
                 continue
-            for item in slots:
+            for slot_idx_1, item in enumerate(slots, start=1):
                 if not isinstance(item, dict) or not item.get("On"):
                     continue
                 rt_id = item.get("RuntimeID")
@@ -841,19 +991,36 @@ def _extract_sends_from_blob(
                     seen_rt.add(rt_id)
                 out_obj = item.get("Output")
                 dest_id = out_obj.get("Value") if isinstance(out_obj, dict) else None
-                if not isinstance(dest_id, int) or dest_id not in bus_uid_to_name:
+                if not isinstance(dest_id, int):
+                    continue
+                is_sc = False
+                if bus_uid_to_name and dest_id in bus_uid_to_name:
+                    dest_name = bus_uid_to_name[dest_id]
+                elif sidechain_uid_to_dest and dest_id in sidechain_uid_to_dest:
+                    dest_name = sidechain_uid_to_dest[dest_id]
+                    is_sc = True
+                else:
                     continue
                 lvl_obj = item.get("Volume")
                 level_db = 0.0
                 if isinstance(lvl_obj, dict):
-                    raw_v = lvl_obj.get("Value")
-                    anchor = lvl_obj.get("AnchorValue")
-                    if isinstance(raw_v, (int, float)) and raw_v <= 0.0:
-                        level_db = -144.0
-                    elif isinstance(anchor, (int, float)) and math.isfinite(anchor) and -144.0 <= anchor <= 24.0:
-                        level_db = float(anchor)
+                    dec_db = _decode_cubase_volume_dict(lvl_obj)
+                    if dec_db is not None:
+                        level_db = dec_db
                 pre = bool(item.get("PrePost", item.get("PreFader", 0)))
-                sends.append(SendRoute(dest_name=bus_uid_to_name[dest_id], level_db=level_db, pre_fader=pre, enabled=True))
+                sends.append(
+                    SendRoute(
+                        dest_name=dest_name,
+                        level_db=level_db,
+                        pre_fader=pre,
+                        enabled=True,
+                        src_chan=0,
+                        dst_chan=2 if is_sc else 0,
+                        midi_flags=31 if is_sc else 0,
+                        slot_index=slot_idx_1,
+                        is_sidechain=is_sc,
+                    )
+                )
 
     # 2. Legacy named-record 'Send' fallback
     send_pat = struct.pack(">I", 5) + b"Send\x00"
@@ -889,12 +1056,67 @@ def _extract_sends_from_blob(
     return sends
 
 
+_INSERTS_SLOT_RE = re.compile(
+    r"^Inserts\\Slot(?:\s+(\d+))?\\([0-9A-Fa-f]{32})(?:-.*)?$"
+)
+_SYNTH_SLOT_RE = re.compile(r"^Slot\\([0-9A-Fa-f]{32})(?:-.*)?$")
+_SENDS_SLOT_RE = re.compile(r"^Sends\\Slot(?:\s+(\d+))?$")
+
+
+def _resolve_automation_track_node(
+    data: bytes,
+    auto_ev: ArchNode,
+    tail: bytes,
+    auto_track_by_ref: dict[int, ArchNode] | None,
+    is_64bit: bool = False,
+) -> ArchNode | None:
+    """Return inline MAutomationTrack child or resolve a deduplicated ARCH back-reference ('shtE' or bare offset)."""
+    at_node = auto_ev.find_first("MAutomationTrack")
+    if at_node is not None:
+        return at_node
+    if not auto_track_by_ref:
+        return None
+    si = tail.find(b"shtE")
+    if si >= 0:
+        # 32-bit RIFF stores the ARCH-body offset at si + 14 (u32_be); 64-bit RIF2 may store u64_be or u32_be nearby.
+        if not is_64bit and si + 18 <= len(tail):
+            cand = struct.unpack_from(">I", tail, si + 14)[0]
+            if cand in auto_track_by_ref:
+                return auto_track_by_ref[cand]
+        if is_64bit:
+            for off in range(si + 10, min(len(tail) - 8, si + 28) + 1):
+                cand64 = struct.unpack_from(">Q", tail, off)[0]
+                if cand64 in auto_track_by_ref:
+                    return auto_track_by_ref[cand64]
+        for off in range(si + 8, min(len(tail) - 4, si + 24) + 1):
+            cand32 = struct.unpack_from(">I", tail, off)[0]
+            if cand32 in auto_track_by_ref:
+                return auto_track_by_ref[cand32]
+    # Older Cubase 34B bare-offset back-reference: tail[4:8] (32-bit) or tail[4:12] (64-bit)
+    if is_64bit and len(tail) >= 12:
+        cand64 = struct.unpack_from(">Q", tail, 4)[0]
+        if cand64 in auto_track_by_ref:
+            return auto_track_by_ref[cand64]
+    if len(tail) >= 8:
+        cand32 = struct.unpack_from(">I", tail, 4)[0]
+        if cand32 in auto_track_by_ref:
+            return auto_track_by_ref[cand32]
+    return None
+
+
 def _extract_automations(
     data: bytes,
     track_event_node: ArchNode,
     sec_to_tick: Callable[[float], float] | None = None,
+    auto_track_by_ref: dict[int, ArchNode] | None = None,
+    is_64bit: bool = False,
 ) -> list[AutomationLane]:
-    """Extract non-empty MAutomationTrackEvent -> MAutoListNode -> MParamEvent curves."""
+    """Extract non-empty MAutomationTrackEvent -> MAutoListNode -> MParamEvent curves.
+
+    Supports track channel lanes (volume, pan, mute), VST3 insert & instrument parameter
+    automation (Inserts\\Slot[ N]\\<FUID>, Slot\\<FUID> with tail_pid = 4200 + Vst::ParamID),
+    send slot automation, and deduplicated 'shtE' MAutomationTrack back-references.
+    """
     lanes: list[AutomationLane] = []
     for auto_ev in [n for n in track_event_node.walk() if n.cls == "MAutomationTrackEvent"]:
         list_node = auto_ev.find_first("MAutoListNode")
@@ -913,60 +1135,147 @@ def _extract_automations(
             continue
         pts.sort(key=lambda p: p.tick)
 
-        # Infer parameter kind from explicit string markers OR Cubase channel automation param ID:
-        # MAutomationTrack (size==14, u32@+2 == 2) + tail[-10:-6] u32_be param ID (0x0401=Volume, 0x0403=Mute)
-        seg = data[auto_ev.start : auto_ev.end]
+        last_child_end = max((c.end for c in auto_ev.children), default=auto_ev.start)
+        tail = data[last_child_end : auto_ev.end]
+        raw_pid = _u32(tail, len(tail) - 10) if len(tail) >= 10 else None
+        at_node = _resolve_automation_track_node(
+            data, auto_ev, tail, auto_track_by_ref=auto_track_by_ref, is_64bit=is_64bit
+        )
+
         param_type = "unknown"
-        if b"Volume\x00" in seg or b"MasterVolume" in seg:
-            param_type = "volume"
-        elif b"Standard Panner" in seg or b"Panner\x00" in seg or b"Pan\x00" in seg:
-            param_type = "pan"
-        elif b"Mute\x00" in seg:
-            param_type = "mute"
-        else:
-            at_node = auto_ev.find_first("MAutomationTrack")
-            if at_node is not None and at_node.size == 14:
-                at_tag = _u32(data, at_node.start + 2)
-                last_child_end = max((c.end for c in auto_ev.children), default=auto_ev.start)
-                tail = data[last_child_end : auto_ev.end]
-                if at_tag == 2 and len(tail) >= 10:
-                    param_id = _u32(tail, len(tail) - 10)
-                    if param_id == 0x0401:
-                        param_type = "volume"
-                    elif param_id == 0x0403:
-                        param_type = "mute"
-        lanes.append(AutomationLane(param_type=param_type, points=pts))
+        plugin_guid = ""
+        plugin_is_inst = False
+        plugin_slot_idx: int | None = None
+        vst_param_id: int | None = None
+        param_name = ""
+
+        if at_node is not None and at_node.size >= 6:
+            at_seg = data[at_node.start : at_node.end]
+            at_tag = _u32(at_seg, 2)
+            if at_tag == 2 and raw_pid is not None:
+                if raw_pid == 0x0401:
+                    param_type = "volume"
+                elif raw_pid == 0x0403:
+                    param_type = "mute"
+                elif raw_pid >= CUBASE_VST_PARAM_BASE and track_event_node.cls == "MDeviceTrackEvent":
+                    # Rack/instrument synth device node parameter automation (e.g. inside VST Instruments/<SlotName>)
+                    param_type = "vst_param"
+                    plugin_is_inst = True
+                    vst_param_id = raw_pid - CUBASE_VST_PARAM_BASE
+                    param_name = f"Synth:{vst_param_id}"
+            elif at_tag == 7 and len(at_seg) >= 10:
+                slen = _u32(at_seg, 6)
+                path_str = ""
+                if 0 < slen <= len(at_seg) - 10:
+                    path_str = at_seg[10 : 10 + slen].split(b"\x00")[0].decode("utf-8", errors="replace")
+                if path_str == "Panner" or "Panner" in path_str:
+                    param_type = "pan"
+                elif m := _INSERTS_SLOT_RE.match(path_str):
+                    param_type = "vst_param"
+                    plugin_slot_idx = int(m.group(1)) if m.group(1) else 1
+                    plugin_guid = m.group(2).upper()
+                    plugin_is_inst = False
+                    if raw_pid is not None and raw_pid >= CUBASE_VST_PARAM_BASE:
+                        vst_param_id = raw_pid - CUBASE_VST_PARAM_BASE
+                    param_name = f"InsertSlot{plugin_slot_idx}:{vst_param_id}" if vst_param_id is not None else path_str
+                elif m := _SYNTH_SLOT_RE.match(path_str):
+                    param_type = "vst_param"
+                    plugin_guid = m.group(1).upper()
+                    plugin_is_inst = True
+                    plugin_slot_idx = None
+                    if raw_pid is not None and raw_pid >= CUBASE_VST_PARAM_BASE:
+                        vst_param_id = raw_pid - CUBASE_VST_PARAM_BASE
+                    param_name = f"Synth:{vst_param_id}" if vst_param_id is not None else path_str
+                elif m := _SENDS_SLOT_RE.match(path_str):
+                    plugin_slot_idx = int(m.group(1)) if m.group(1) else 1
+                    if raw_pid == 0x1001:
+                        param_type = "send_level"
+                    elif raw_pid == 0x1000:
+                        param_type = "send_mute"
+                    param_name = path_str
+                elif path_str.startswith("DirectRouting\\"):
+                    param_type = "direct_routing"
+                    param_name = path_str
+                elif path_str == "InputFilter":
+                    param_type = "input_filter"
+                    param_name = f"InputFilter:{raw_pid}" if raw_pid is not None else path_str
+                elif path_str.startswith("Modulators\\"):
+                    param_type = "modulator"
+                    param_name = path_str
+                elif path_str.lower() == "all controller":
+                    param_type = "midi_cc_auto"
+                    param_name = f"CC:{raw_pid}" if raw_pid is not None else path_str
+
+        # String-marker fallback for synthetic/minimal fixtures without MAutomationTrack structure
+        if param_type == "unknown":
+            seg = data[auto_ev.start : auto_ev.end]
+            if b"Volume\x00" in seg or b"MasterVolume" in seg:
+                param_type = "volume"
+            elif b"Standard Panner" in seg or b"Panner\x00" in seg or b"Pan\x00" in seg:
+                param_type = "pan"
+            elif b"Mute\x00" in seg:
+                param_type = "mute"
+
+        lanes.append(
+            AutomationLane(
+                param_type=param_type,
+                points=pts,
+                plugin_guid=plugin_guid,
+                plugin_is_instrument=plugin_is_inst,
+                plugin_slot_index=plugin_slot_idx,
+                vst_param_id=vst_param_id,
+                param_name=param_name,
+            )
+        )
     return lanes
 
 
-def _extract_mixer_and_plugins(
-    data: bytes,
-    track_node: ArchNode,
+def _extract_mixer_and_plugins_from_blob(
+    seg: bytes,
     track_is_instrument: bool = False,
     bus_uid_to_name: dict[int, str] | None = None,
+    sidechain_uid_to_dest: dict[int, str] | None = None,
 ) -> dict[str, Any]:
-    """Extract Volume dB, Pan, Solo, Mute, Name, VST3 plugin chain, and Sends."""
+    """Extract Volume dB, Pan/DualPan, PreGain, Phase, Solo, Mute, Bus UID, OutputBusValue, VST3 chain, and Sends."""
     info: dict[str, Any] = {
         "name": "",
         "volume_db": 0.0,
         "pan": 0.0,
+        "pan_mode": 0,
+        "dual_pan_l": -1.0,
+        "dual_pan_r": 1.0,
+        "phase_invert": False,
+        "input_gain_db": 0.0,
         "mute": False,
         "solo": False,
+        "bus_uid": None,
+        "output_bus_uid": None,
         "plugins": [],
         "plugin_chain": [],
         "sends": [],
     }
-    seg = data[track_node.start : track_node.end]
 
-    for key in (b"Name\x00", b"Volume\x00", b"Solo\x00", b"Mute\x00", b"SoloFlag\x00"):
+    for key in (
+        b"Name\x00",
+        b"Volume\x00",
+        b"InputGain\x00",
+        b"InputPhase\x00",
+        b"Solo\x00",
+        b"Mute\x00",
+        b"SoloFlag\x00",
+        b"Bus UID\x00",
+        b"OutputBusValue\x00",
+    ):
         pat = struct.pack(">I", len(key)) + key
         # Channel mute ('SoloFlag') & Solo appear in the channel footer after SummingMode if present
         search_start = 0
-        if key in (b"Solo\x00", b"SoloFlag\x00"):
+        if key in (b"Solo\x00", b"SoloFlag\x00", b"OutputBusValue\x00"):
             sm = seg.find(b"SummingMode\x00")
             if sm >= 0:
                 search_start = sm
         idx = seg.find(pat, search_start)
+        if idx < 0 and search_start > 0:
+            idx = seg.find(pat, 0)
         if idx < 0:
             continue
         try:
@@ -976,12 +1285,17 @@ def _extract_mixer_and_plugins(
         if k == "Name" and isinstance(v, dict) and isinstance(v.get("String"), str):
             info["name"] = v["String"]
         elif k == "Volume" and isinstance(v, dict):
-            anchor = v.get("AnchorValue")
-            raw_v = v.get("Value")
-            if isinstance(raw_v, (int, float)) and raw_v <= 0.0:
-                info["volume_db"] = -144.0
-            elif isinstance(anchor, (int, float)) and math.isfinite(anchor) and -144.0 <= anchor <= 24.0:
-                info["volume_db"] = float(anchor)
+            dec_db = _decode_cubase_volume_dict(v)
+            if dec_db is not None:
+                info["volume_db"] = dec_db
+        elif k == "InputGain" and isinstance(v, dict):
+            raw_ig = v.get("Value")
+            if isinstance(raw_ig, (int, float)) and math.isfinite(raw_ig) and 0.0 <= raw_ig <= 32767.0:
+                if abs(float(raw_ig) - 16383.5) > 0.5:
+                    info["input_gain_db"] = ((float(raw_ig) - 16383.5) / 16383.5) * 48.0
+        elif k == "InputPhase":
+            if isinstance(v, int) and v != 0:
+                info["phase_invert"] = True
         elif k == "Solo":
             info["solo"] = bool(v)
         elif k == "Mute":
@@ -990,9 +1304,15 @@ def _extract_mixer_and_plugins(
             # Cubase stores channel Mute bit in SoloFlag (bit 0 = muted)
             if isinstance(v, int) and (v & 0x01):
                 info["mute"] = True
+        elif k == "Bus UID" and isinstance(v, int):
+            info["bus_uid"] = v
+        elif k == "OutputBusValue":
+            out_uid = v.get("Value") if isinstance(v, dict) else v
+            if isinstance(out_uid, int) and out_uid > 0:
+                info["output_bus_uid"] = out_uid
 
-    # Channel Output Panner decode: locate Standard Panner directly following SummingMode (<650B, PannerType=2)
-    # audioComponent is 20 bytes: <f lr_pan (0.0=L..0.5=C..1.0=R), <f fr_pan (0.5), <I mode, <I ch, <f ...
+    # Channel Output Panner decode: locate Standard Panner or Stereo Combined Panner after SummingMode (<700B)
+    # audioComponent is 20 bytes: <f pos_l (0..1), <f pos_r (0..1), <I mode, <I ch, <f ...
     pan_anchor = b"audioComponent\x00\x00\x02\x00\x07"
     sm_pos = 0
     while True:
@@ -1000,11 +1320,13 @@ def _extract_mixer_and_plugins(
         if sm_idx < 0:
             break
         sm_pos = sm_idx + 12
-        # Channel Output Panner immediately follows SummingMode (~480 bytes away); Send panners are >1000 bytes away
         sp_idx = seg.find(b"Standard Panner\x00", sm_idx, sm_idx + 700)
-        if sp_idx < 0:
+        cp_idx = seg.find(b"Stereo Combined Panner\x00", sm_idx, sm_idx + 700)
+        is_combined = cp_idx >= 0 and (sp_idx < 0 or cp_idx < sp_idx)
+        pan_lbl_idx = cp_idx if is_combined else sp_idx
+        if pan_lbl_idx < 0:
             continue
-        pidx = seg.find(pan_anchor, sp_idx, sp_idx + 1024)
+        pidx = seg.find(pan_anchor, pan_lbl_idx, pan_lbl_idx + 1024)
         if pidx < 0:
             continue
         blen_pos = pidx + len(pan_anchor)
@@ -1013,14 +1335,289 @@ def _extract_mixer_and_plugins(
             if 8 <= blen <= 64 and blen_pos + 4 + 8 <= len(seg):
                 p0, p1 = struct.unpack_from("<ff", seg, blen_pos + 4)
                 if 0.0 <= p0 <= 1.0 and 0.0 <= p1 <= 1.0:
-                    info["pan"] = max(-1.0, min(1.0, (p0 - 0.5) * 2.0))
+                    if is_combined:
+                        info["pan_mode"] = 6
+                        info["dual_pan_l"] = max(-1.0, min(1.0, (p0 - 0.5) * 2.0))
+                        info["dual_pan_r"] = max(-1.0, min(1.0, (p1 - 0.5) * 2.0))
+                        info["pan"] = max(-1.0, min(1.0, ((p0 + p1) * 0.5 - 0.5) * 2.0))
+                    else:
+                        info["pan"] = max(-1.0, min(1.0, (p0 - 0.5) * 2.0))
                     break
 
     chain = _extract_plugins_from_blob(seg, track_is_instrument=track_is_instrument)
     info["plugin_chain"] = chain
     info["plugins"] = [p.name for p in chain]
-    info["sends"] = _extract_sends_from_blob(seg, bus_uid_to_name=bus_uid_to_name)
+    info["sends"] = _extract_sends_from_blob(
+        seg,
+        bus_uid_to_name=bus_uid_to_name,
+        sidechain_uid_to_dest=sidechain_uid_to_dest,
+    )
     return info
+
+
+def _extract_mixer_and_plugins(
+    data: bytes,
+    track_node: ArchNode,
+    track_is_instrument: bool = False,
+    bus_uid_to_name: dict[int, str] | None = None,
+    sidechain_uid_to_dest: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """Extract Volume dB, Pan, PreGain, Phase, Solo, Mute, Name, OutputBusValue, VST3 plugin chain, and Sends."""
+    seg = data[track_node.start : track_node.end]
+    return _extract_mixer_and_plugins_from_blob(
+        seg,
+        track_is_instrument=track_is_instrument,
+        bus_uid_to_name=bus_uid_to_name,
+        sidechain_uid_to_dest=sidechain_uid_to_dest,
+    )
+
+
+def _extract_instrument_channels(
+    seg: bytes,
+    bus_uid_to_name: dict[int, str] | None = None,
+    sidechain_uid_to_dest: dict[int, str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    """Split a Cubase MInstrumentTrack / Synth Rack slot into host channel + active multi-out sub-channels.
+
+    Returns (host_mixer_info, sub_output_infos, host_num_channels).
+    When no Output Index > 0 sub-channels exist, returns (host_mixer_info, [], 2).
+    """
+    oc_pat = struct.pack(">I", 16) + b"Output Channels\x00"
+    oi_pat = struct.pack(">I", 13) + b"Output Index\x00"
+    oc_idx = seg.find(oc_pat)
+    if oc_idx < 0:
+        return (
+            _extract_mixer_and_plugins_from_blob(
+                seg,
+                track_is_instrument=True,
+                bus_uid_to_name=bus_uid_to_name,
+                sidechain_uid_to_dest=sidechain_uid_to_dest,
+            ),
+            [],
+            2,
+        )
+
+    entries: list[tuple[int, int]] = []
+    pos = oc_idx
+    while True:
+        oi = seg.find(oi_pat, pos)
+        if oi < 0:
+            break
+        pos = oi + len(oi_pat)
+        try:
+            (_, out_idx), _ = parse_named_record(seg, oi, max_depth=2)
+        except ValueError:
+            continue
+        if isinstance(out_idx, int) and 0 <= out_idx < 64:
+            entries.append((oi, out_idx))
+
+    sub_entries = [(i, oi, out_idx) for i, (oi, out_idx) in enumerate(entries) if out_idx > 0]
+    if not sub_entries:
+        return (
+            _extract_mixer_and_plugins_from_blob(
+                seg,
+                track_is_instrument=True,
+                bus_uid_to_name=bus_uid_to_name,
+                sidechain_uid_to_dest=sidechain_uid_to_dest,
+            ),
+            [],
+            2,
+        )
+
+    # Host track covers everything before the first sub-output (includes Synth Slot + Output Index 0 main channel)
+    first_sub_off = sub_entries[0][1]
+    host_info = _extract_mixer_and_plugins_from_blob(
+        seg[:first_sub_off],
+        track_is_instrument=True,
+        bus_uid_to_name=bus_uid_to_name,
+        sidechain_uid_to_dest=sidechain_uid_to_dest,
+    )
+
+    sub_outputs: list[dict[str, Any]] = []
+    seen_out_indices: set[int] = set()
+    max_out_idx = 0
+    for list_i, start_off, out_idx in sub_entries:
+        if out_idx in seen_out_indices:
+            continue
+        seen_out_indices.add(out_idx)
+        end_off = entries[list_i + 1][0] if list_i + 1 < len(entries) else len(seg)
+        sub_chunk = seg[start_off:end_off]
+        sub_info = _extract_mixer_and_plugins_from_blob(
+            sub_chunk,
+            track_is_instrument=False,
+            bus_uid_to_name=bus_uid_to_name,
+            sidechain_uid_to_dest=sidechain_uid_to_dest,
+        )
+        sub_info["output_index"] = out_idx
+        sub_outputs.append(sub_info)
+        if out_idx > max_out_idx:
+            max_out_idx = out_idx
+
+    # Stereo channel pair [out_idx*2, out_idx*2+1] per output bus, capped at REAPER's 64-channel track limit
+    host_num_channels = min(64, max(2, (max_out_idx + 1) * 2))
+    if host_num_channels % 2 == 1:
+        host_num_channels = min(64, host_num_channels + 1)
+    for plug in host_info["plugin_chain"]:
+        if plug.is_instrument:
+            plug.num_outputs = host_num_channels
+    return host_info, sub_outputs, host_num_channels
+
+
+def _extract_midi_track_routing(seg: bytes) -> tuple[str, int | None]:
+    """Decode modern Cubase MMidiTrack header -> (target_device_id, midi_channel_0_15_or_None).
+
+    Header layout (big-endian):
+      u16 conn_type(3), lpstr dev_name (e.g. '<FUID>-0'), 3..4B zero pad, lpstr port_name,
+      u16 in_type, lpstr in_dev, u16 in_port_type, lpstr in_port, u32 midi_channel (0..15 or 0xFFFFFFFF=Any).
+    """
+    if len(seg) < 16:
+        return "", None
+    try:
+        conn_type = struct.unpack_from(">H", seg, 0)[0]
+        if conn_type not in (1, 2, 3, 4):
+            return "", None
+        dev_name, pos = _read_cstr_u32(seg, 2)
+        if not dev_name:
+            return "", None
+        # Skip 3..4 zero padding bytes between dev_name and port_name lpstr
+        gap_len = 0
+        while pos + gap_len < len(seg) and seg[pos + gap_len] == 0 and gap_len < 12:
+            gap_len += 1
+        p_port = pos + max(0, gap_len - 3)
+        if p_port + 4 > len(seg):
+            return dev_name.strip(), None
+        _, pos = _read_cstr_u32(seg, p_port)
+        if pos + 2 > len(seg):
+            return dev_name.strip(), None
+        pos += 2  # in_type
+        _, pos = _read_cstr_u32(seg, pos)  # in_dev
+        if pos + 2 > len(seg):
+            return dev_name.strip(), None
+        pos += 2  # in_port_type
+        _, pos = _read_cstr_u32(seg, pos)  # in_port
+        if pos + 4 > len(seg):
+            return dev_name.strip(), None
+        raw_ch = struct.unpack_from(">I", seg, pos)[0]
+        midi_ch = raw_ch if 0 <= raw_ch <= 15 else None
+        return dev_name.strip(), midi_ch
+    except ValueError:
+        return "", None
+
+
+def _extract_synth_rack_tracks(
+    dev_blob: bytes,
+    bus_uid_to_name: dict[int, str] | None = None,
+    sidechain_uid_to_dest: dict[int, str] | None = None,
+) -> tuple[list[Track], list[tuple[Track, Track, int]]]:
+    """Extract VST Instrument Rack slots (and any multi-out sub-channels) from the Devices section."""
+    sr_pat = struct.pack(">I", 11) + b"Synth Rack\x00"
+    sr_idx = dev_blob.find(sr_pat)
+    if sr_idx < 0:
+        return [], []
+    sr_end_markers = [
+        p
+        for kw in (b"Control Room", b"Monitor 1", b"Audition")
+        if (p := dev_blob.find(kw, sr_idx + len(sr_pat))) > sr_idx
+    ]
+    sr_seg = dev_blob[sr_idx : (min(sr_end_markers) if sr_end_markers else len(dev_blob))]
+
+    # Split Synth Rack by top-level instrument slots: each slot's real synth Plugin UID
+    # is the LAST non-stock Plugin UID preceding its 'Output Channels' block.
+    oc_pat = struct.pack(">I", 16) + b"Output Channels\x00"
+    uid_pat = struct.pack(">I", 11) + b"Plugin UID\x00"
+    rt_pat = struct.pack(">I", 10) + b"RuntimeID\x00"
+    slot_starts: list[int] = []
+    pos = 0
+    while True:
+        oc_i = sr_seg.find(oc_pat, pos)
+        if oc_i < 0:
+            break
+        search_lo = max(pos, slot_starts[-1] + len(uid_pat) if slot_starts else 0)
+        last_real_uid: int | None = None
+        up = search_lo
+        while True:
+            ui = sr_seg.find(uid_pat, up, oc_i)
+            if ui < 0:
+                break
+            up = ui + len(uid_pat)
+            try:
+                (_, uo), _ = parse_named_record(sr_seg, ui, max_depth=3)
+                g = str(uo.get("GUID", "")).strip().upper() if isinstance(uo, dict) else ""
+                if len(g) == 32 and g not in STOCK_CHANNEL_STRIP_GUIDS:
+                    last_real_uid = ui
+            except ValueError:
+                pass
+        if last_real_uid is not None:
+            pre_lo = max(search_lo, last_real_uid - 256)
+            rt_i = sr_seg.rfind(rt_pat, pre_lo, last_real_uid)
+            start_anchor = rt_i if rt_i >= 0 else max(search_lo, last_real_uid - 160)
+            slot_starts.append(start_anchor)
+        pos = oc_i + len(oc_pat)
+
+    if not slot_starts:
+        return [], []
+
+    tracks: list[Track] = []
+    multiout_links: list[tuple[Track, Track, int]] = []
+    for idx, st in enumerate(slot_starts):
+        en = slot_starts[idx + 1] if idx + 1 < len(slot_starts) else len(sr_seg)
+        chunk = sr_seg[st:en]
+        host_info, sub_outputs, host_nchan = _extract_instrument_channels(
+            chunk,
+            bus_uid_to_name=bus_uid_to_name,
+            sidechain_uid_to_dest=sidechain_uid_to_dest,
+        )
+        if not host_info["plugin_chain"]:
+            continue
+        inst_plug = next((p for p in host_info["plugin_chain"] if p.is_instrument), host_info["plugin_chain"][0])
+        inst_plug.is_instrument = True
+        inst_plug.num_outputs = host_nchan
+        host_name = str(host_info.get("name") or inst_plug.name or f"Rack {idx + 1}").strip()
+        host_tr = Track(
+            name=host_name,
+            kind="instrument",
+            volume_db=float(host_info.get("volume_db", 0.0)),
+            pan=float(host_info.get("pan", 0.0)),
+            pan_mode=int(host_info.get("pan_mode", 0)),
+            dual_pan_l=float(host_info.get("dual_pan_l", -1.0)),
+            dual_pan_r=float(host_info.get("dual_pan_r", 1.0)),
+            phase_invert=bool(host_info.get("phase_invert", False)),
+            input_gain_db=float(host_info.get("input_gain_db", 0.0)),
+            mute=bool(host_info.get("mute", False)),
+            solo=bool(host_info.get("solo", False)),
+            num_channels=host_nchan,
+            bus_uid=host_info.get("bus_uid"),
+            output_bus_uid=host_info.get("output_bus_uid"),
+            plugins=list(host_info.get("plugins", [])),
+            plugin_chain=list(host_info.get("plugin_chain", [])),
+            sends=list(host_info.get("sends", [])),
+        )
+        tracks.append(host_tr)
+        for sub in sub_outputs:
+            out_i = int(sub["output_index"])
+            sub_name = str(sub.get("name") or f"{host_name} Out {out_i + 1}").strip()
+            sub_tr = Track(
+                name=sub_name,
+                kind="instrument_out",
+                volume_db=float(sub.get("volume_db", 0.0)),
+                pan=float(sub.get("pan", 0.0)),
+                pan_mode=int(sub.get("pan_mode", 0)),
+                dual_pan_l=float(sub.get("dual_pan_l", -1.0)),
+                dual_pan_r=float(sub.get("dual_pan_r", 1.0)),
+                phase_invert=bool(sub.get("phase_invert", False)),
+                input_gain_db=float(sub.get("input_gain_db", 0.0)),
+                mute=bool(sub.get("mute", False)),
+                solo=bool(sub.get("solo", False)),
+                bus_uid=sub.get("bus_uid"),
+                output_bus_uid=sub.get("output_bus_uid"),
+                output_index=out_i,
+                plugins=list(sub.get("plugins", [])),
+                plugin_chain=list(sub.get("plugin_chain", [])),
+                sends=list(sub.get("sends", [])),
+            )
+            tracks.append(sub_tr)
+            multiout_links.append((host_tr, sub_tr, out_i))
+    return tracks, multiout_links
 
 
 def _collect_bus_uid_map(data: bytes, nodes: list[ArchNode]) -> dict[int, str]:
@@ -1067,14 +1664,78 @@ def _collect_bus_uid_map(data: bytes, nodes: list[ArchNode]) -> dict[int, str]:
     return bus_map
 
 
+def _collect_sidechain_bus_map(data: bytes, nodes: list[ArchNode]) -> dict[int, str]:
+    """Collect plugin Sidechain Bus Id 0 -> owning track/bus name mappings."""
+    sc_pat = struct.pack(">I", 19) + b"Sidechain Bus Id 0\x00"
+    name_pat = struct.pack(">I", 5) + b"Name\x00"
+    sc_map: dict[int, str] = {}
+    for nd in nodes:
+        if nd.cls not in ("MAudioTrack", "MInstrumentTrack", "MDeviceTrackEvent"):
+            continue
+        seg = data[nd.start : nd.end]
+        if sc_pat not in seg:
+            continue
+        cname = ""
+        ni = seg.find(name_pat)
+        if ni >= 0:
+            try:
+                (_, nv), _ = parse_named_record(seg, ni, max_depth=3)
+                cname = nv.get("String", "").strip() if isinstance(nv, dict) else str(nv).strip()
+            except ValueError:
+                pass
+        if not cname and nd.parent is not None:
+            ln = nd.parent.find_first("MListNode")
+            if ln is not None:
+                cname = _read_first_cstr(data, ln).strip()
+        if not cname:
+            continue
+        pos = 0
+        while True:
+            si = seg.find(sc_pat, pos)
+            if si < 0:
+                break
+            pos = si + len(sc_pat)
+            try:
+                (_, sc_id), _ = parse_named_record(seg, si, max_depth=2)
+                if isinstance(sc_id, int) and sc_id > 0:
+                    sc_map[sc_id] = cname
+            except ValueError:
+                pass
+    return sc_map
+
+
+def _extract_project_sample_rate(data: bytes) -> int | None:
+    """Extract authoritative project sample rate from Cubase AudioSampleRate -> Float (f64_be)."""
+    valid_rates = {22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 384000}
+    anchor = b"AudioSampleRate\x00"
+    pos = 0
+    while True:
+        idx = data.find(anchor, pos)
+        if idx < 0:
+            return None
+        pos = idx + len(anchor)
+        fl_i = data.find(b"Float\x00\x00\x04", idx, min(len(data), idx + 160))
+        if fl_i >= 0 and fl_i + 16 <= len(data):
+            val = struct.unpack_from(">d", data, fl_i + 8)[0]
+            if math.isfinite(val):
+                iv = int(round(val))
+                if iv in valid_rates:
+                    return iv
+
+
 def _extract_master_bus(
     data: bytes,
     top_tlist: ArchNode,
     sec_to_tick: Callable[[float], float] | None = None,
-) -> tuple[list[PluginInstance], list[AutomationLane]]:
-    """Scan system Output Channels folder for master bus VST3 inserts & automations."""
+    auto_track_by_ref: dict[int, ArchNode] | None = None,
+    is_64bit: bool = False,
+) -> tuple[list[PluginInstance], list[AutomationLane], float, bool]:
+    """Scan system Output Channels folder for master bus VST3 inserts, automations, volume dB, and mute."""
     master_plugs: list[PluginInstance] = []
     master_autos: list[AutomationLane] = []
+    master_vol_db = 0.0
+    master_mute = False
+    found_mixer = False
     for child in top_tlist.children:
         if child.cls != "MFolderTrack":
             continue
@@ -1085,13 +1746,24 @@ def _extract_master_bus(
         for dev in sub_list.children:
             seg = data[dev.start : dev.end]
             if b"Stereo Out" in seg or b"OutputChannel" in seg:
+                if not found_mixer:
+                    m_info = _extract_mixer_and_plugins_from_blob(seg, track_is_instrument=False)
+                    master_vol_db = float(m_info.get("volume_db", 0.0))
+                    master_mute = bool(m_info.get("mute", False))
+                    found_mixer = True
                 plugs = _extract_plugins_from_blob(seg, track_is_instrument=False)
                 if plugs and not master_plugs:
                     master_plugs = plugs
-                autos = _extract_automations(data, dev, sec_to_tick=sec_to_tick)
+                autos = _extract_automations(
+                    data,
+                    dev,
+                    sec_to_tick=sec_to_tick,
+                    auto_track_by_ref=auto_track_by_ref,
+                    is_64bit=is_64bit,
+                )
                 if autos:
                     master_autos.extend(autos)
-    return master_plugs, master_autos
+    return master_plugs, master_autos, master_vol_db, master_mute
 
 
 def _parse_track_list(
@@ -1105,6 +1777,11 @@ def _parse_track_list(
     clip_by_ref: dict[int, AudioClipRef] | None = None,
     sec_to_tick: Callable[[float], float] | None = None,
     bus_uid_to_name: dict[int, str] | None = None,
+    sidechain_uid_to_dest: dict[int, str] | None = None,
+    audio_index: dict[str, Path] | None = None,
+    auto_track_by_ref: dict[int, ArchNode] | None = None,
+    pending_multiout_links: list[tuple[Track, Track, int]] | None = None,
+    rack_automations_out: list[AutomationLane] | None = None,
 ) -> None:
     bus_uid_pat = struct.pack(">I", 8) + b"Bus UID\x00"
     for child in tlist_node.children:
@@ -1112,6 +1789,30 @@ def _parse_track_list(
             sub_list = child.find_first("MTrackList")
             folder_name = _read_first_cstr(data, sub_list) if sub_list else "Folder"
             if folder_name in SYSTEM_FOLDER_NAMES:
+                continue
+            if folder_name in VST_RACK_FOLDER_NAMES:
+                # Rack instrument plugins live in Devices -> Synth Rack (or linked MInstrumentTrackEvent);
+                # collect any Rack parameter automation lanes keyed by sub-folder slot name.
+                if rack_automations_out is not None and sub_list is not None:
+                    for rack_sub in sub_list.children:
+                        r_sub_list = rack_sub.find_first("MTrackList") if rack_sub.cls == "MFolderTrack" else None
+                        slot_label = _read_first_cstr(data, r_sub_list) if r_sub_list is not None else ""
+                        dev_nodes = (
+                            [c for c in r_sub_list.children if c.cls == "MDeviceTrackEvent"]
+                            if r_sub_list is not None
+                            else ([rack_sub] if rack_sub.cls == "MDeviceTrackEvent" else [])
+                        )
+                        for dnode in dev_nodes:
+                            for lane in _extract_automations(
+                                data,
+                                dnode,
+                                sec_to_tick=sec_to_tick,
+                                auto_track_by_ref=auto_track_by_ref,
+                                is_64bit=is_64bit,
+                            ):
+                                if slot_label and not lane.param_name.startswith(slot_label + ":"):
+                                    lane.param_name = f"{slot_label}:{lane.param_name or lane.param_type}"
+                                rack_automations_out.append(lane)
                 continue
             nested: list[Track] = []
             if sub_list is not None:
@@ -1126,6 +1827,11 @@ def _parse_track_list(
                     clip_by_ref=clip_by_ref,
                     sec_to_tick=sec_to_tick,
                     bus_uid_to_name=bus_uid_to_name,
+                    sidechain_uid_to_dest=sidechain_uid_to_dest,
+                    audio_index=audio_index,
+                    auto_track_by_ref=auto_track_by_ref,
+                    pending_multiout_links=pending_multiout_links,
+                    rack_automations_out=rack_automations_out,
                 )
             if not nested:
                 continue
@@ -1138,16 +1844,27 @@ def _parse_track_list(
             tr_name = _read_first_cstr(data, list_node) if list_node else ""
             is_inst = child.cls == "MInstrumentTrackEvent"
             mixer_node = child.find_first("MInstrumentTrack") or child.find_first("MMidiTrack")
-            mixer = (
-                _extract_mixer_and_plugins(
+            sub_outputs: list[dict[str, Any]] = []
+            host_nchan = 2
+            if mixer_node is not None and is_inst:
+                mixer, sub_outputs, host_nchan = _extract_instrument_channels(
+                    data[mixer_node.start : mixer_node.end],
+                    bus_uid_to_name=bus_uid_to_name,
+                    sidechain_uid_to_dest=sidechain_uid_to_dest,
+                )
+            elif mixer_node is not None:
+                mixer = _extract_mixer_and_plugins(
                     data,
                     mixer_node,
-                    track_is_instrument=is_inst,
+                    track_is_instrument=False,
                     bus_uid_to_name=bus_uid_to_name,
+                    sidechain_uid_to_dest=sidechain_uid_to_dest,
                 )
-                if mixer_node
-                else {}
-            )
+            else:
+                mixer = {}
+            midi_target_id, midi_ch = ("", None)
+            if not is_inst and mixer_node is not None and mixer_node.cls == "MMidiTrack":
+                midi_target_id, midi_ch = _extract_midi_track_routing(data[mixer_node.start : mixer_node.end])
             name = tr_name or mixer.get("name") or ("Instrument" if is_inst else "MIDI")
 
             midi_parts: list[MidiPart] = []
@@ -1165,21 +1882,62 @@ def _parse_track_list(
                     if part is not None:
                         midi_parts.append(part)
 
-            tracks_out.append(
-                Track(
-                    name=name,
-                    kind="instrument" if is_inst else "midi",
-                    volume_db=float(mixer.get("volume_db", 0.0)),
-                    pan=float(mixer.get("pan", 0.0)),
-                    mute=bool(mixer.get("mute", False)),
-                    solo=bool(mixer.get("solo", False)),
-                    midi_parts=midi_parts,
-                    plugins=list(mixer.get("plugins", [])),
-                    plugin_chain=list(mixer.get("plugin_chain", [])),
-                    sends=list(mixer.get("sends", [])),
-                    automations=_extract_automations(data, child, sec_to_tick=sec_to_tick),
-                )
+            host_tr = Track(
+                name=name,
+                kind="instrument" if is_inst else "midi",
+                volume_db=float(mixer.get("volume_db", 0.0)),
+                pan=float(mixer.get("pan", 0.0)),
+                pan_mode=int(mixer.get("pan_mode", 0)),
+                dual_pan_l=float(mixer.get("dual_pan_l", -1.0)),
+                dual_pan_r=float(mixer.get("dual_pan_r", 1.0)),
+                phase_invert=bool(mixer.get("phase_invert", False)),
+                input_gain_db=float(mixer.get("input_gain_db", 0.0)),
+                mute=bool(mixer.get("mute", False)),
+                solo=bool(mixer.get("solo", False)),
+                num_channels=host_nchan,
+                bus_uid=mixer.get("bus_uid"),
+                output_bus_uid=mixer.get("output_bus_uid"),
+                midi_target_id=midi_target_id,
+                midi_channel=midi_ch,
+                midi_parts=midi_parts,
+                plugins=list(mixer.get("plugins", [])),
+                plugin_chain=list(mixer.get("plugin_chain", [])),
+                sends=list(mixer.get("sends", [])),
+                automations=_extract_automations(
+                    data,
+                    child,
+                    sec_to_tick=sec_to_tick,
+                    auto_track_by_ref=auto_track_by_ref,
+                    is_64bit=is_64bit,
+                ),
             )
+            tracks_out.append(host_tr)
+
+            for sub in sub_outputs:
+                out_i = int(sub["output_index"])
+                sub_name = str(sub.get("name") or f"{name} Out {out_i + 1}").strip()
+                sub_tr = Track(
+                    name=sub_name,
+                    kind="instrument_out",
+                    volume_db=float(sub.get("volume_db", 0.0)),
+                    pan=float(sub.get("pan", 0.0)),
+                    pan_mode=int(sub.get("pan_mode", 0)),
+                    dual_pan_l=float(sub.get("dual_pan_l", -1.0)),
+                    dual_pan_r=float(sub.get("dual_pan_r", 1.0)),
+                    phase_invert=bool(sub.get("phase_invert", False)),
+                    input_gain_db=float(sub.get("input_gain_db", 0.0)),
+                    mute=bool(sub.get("mute", False)),
+                    solo=bool(sub.get("solo", False)),
+                    bus_uid=sub.get("bus_uid"),
+                    output_bus_uid=sub.get("output_bus_uid"),
+                    output_index=out_i,
+                    plugins=list(sub.get("plugins", [])),
+                    plugin_chain=list(sub.get("plugin_chain", [])),
+                    sends=list(sub.get("sends", [])),
+                )
+                tracks_out.append(sub_tr)
+                if pending_multiout_links is not None:
+                    pending_multiout_links.append((host_tr, sub_tr, out_i))
 
         elif child.cls == "MAudioTrackEvent":
             list_node = child.find_first("MListNode")
@@ -1191,6 +1949,7 @@ def _parse_track_list(
                     mixer_node,
                     track_is_instrument=False,
                     bus_uid_to_name=bus_uid_to_name,
+                    sidechain_uid_to_dest=sidechain_uid_to_dest,
                 )
                 if mixer_node
                 else {}
@@ -1210,6 +1969,7 @@ def _parse_track_list(
                         is_64bit=is_64bit,
                         is_linear=is_linear,
                         sec_to_tick=sec_to_tick,
+                        audio_index=audio_index,
                     )
                     if aev is not None:
                         audio_events.append(aev)
@@ -1220,13 +1980,26 @@ def _parse_track_list(
                     kind="audio",
                     volume_db=float(mixer.get("volume_db", 0.0)),
                     pan=float(mixer.get("pan", 0.0)),
+                    pan_mode=int(mixer.get("pan_mode", 0)),
+                    dual_pan_l=float(mixer.get("dual_pan_l", -1.0)),
+                    dual_pan_r=float(mixer.get("dual_pan_r", 1.0)),
+                    phase_invert=bool(mixer.get("phase_invert", False)),
+                    input_gain_db=float(mixer.get("input_gain_db", 0.0)),
                     mute=bool(mixer.get("mute", False)),
                     solo=bool(mixer.get("solo", False)),
+                    bus_uid=mixer.get("bus_uid"),
+                    output_bus_uid=mixer.get("output_bus_uid"),
                     audio_events=audio_events,
                     plugins=list(mixer.get("plugins", [])),
                     plugin_chain=list(mixer.get("plugin_chain", [])),
                     sends=list(mixer.get("sends", [])),
-                    automations=_extract_automations(data, child, sec_to_tick=sec_to_tick),
+                    automations=_extract_automations(
+                        data,
+                        child,
+                        sec_to_tick=sec_to_tick,
+                        auto_track_by_ref=auto_track_by_ref,
+                        is_64bit=is_64bit,
+                    ),
                 )
             )
 
@@ -1239,22 +2012,90 @@ def _parse_track_list(
                 child,
                 track_is_instrument=False,
                 bus_uid_to_name=bus_uid_to_name,
+                sidechain_uid_to_dest=sidechain_uid_to_dest,
             )
-            name = str(mixer.get("name") or "").strip() or "FX"
+            is_group_bus = b"GroupChannel" in seg
+            name = str(mixer.get("name") or "").strip() or ("Group" if is_group_bus else "FX")
             tracks_out.append(
                 Track(
                     name=name,
-                    kind="fx",
+                    kind="group" if is_group_bus else "fx",
                     volume_db=float(mixer.get("volume_db", 0.0)),
                     pan=float(mixer.get("pan", 0.0)),
+                    pan_mode=int(mixer.get("pan_mode", 0)),
+                    dual_pan_l=float(mixer.get("dual_pan_l", -1.0)),
+                    dual_pan_r=float(mixer.get("dual_pan_r", 1.0)),
+                    phase_invert=bool(mixer.get("phase_invert", False)),
+                    input_gain_db=float(mixer.get("input_gain_db", 0.0)),
                     mute=bool(mixer.get("mute", False)),
                     solo=bool(mixer.get("solo", False)),
+                    bus_uid=mixer.get("bus_uid"),
+                    output_bus_uid=mixer.get("output_bus_uid"),
                     plugins=list(mixer.get("plugins", [])),
                     plugin_chain=list(mixer.get("plugin_chain", [])),
                     sends=list(mixer.get("sends", [])),
-                    automations=_extract_automations(data, child, sec_to_tick=sec_to_tick),
+                    automations=_extract_automations(
+                        data,
+                        child,
+                        sec_to_tick=sec_to_tick,
+                        auto_track_by_ref=auto_track_by_ref,
+                        is_64bit=is_64bit,
+                    ),
                 )
             )
+
+
+def _match_midi_track_to_rack_host(midi_tr: Track, rack_hosts: list[tuple[int, Track]]) -> int | None:
+    """Match a Rack-fed MIDI track to its target Synth Rack host track index.
+
+    Priority:
+      1) Exact Cubase IDString match (e.g. '56535441676C70616D706C6520677569-2' -> instance #2)
+      2) GUID match from midi_target_id prefix (32-hex FUID)
+      3) Track/plugin name substring match (single-host fallback)
+    """
+    if not rack_hosts:
+        return None
+    tgt = midi_tr.midi_target_id.strip()
+    if tgt:
+        tgt_up = tgt.upper()
+        # Pass 1: exact IDString match on host instrument plugin
+        for host_idx, host_tr in rack_hosts:
+            for p in host_tr.plugin_chain:
+                if p.id_string and p.id_string.strip().upper() == tgt_up:
+                    return host_idx
+        # Pass 2: GUID prefix match (first 32 hex chars) + optional '-N' instance ordinal
+        m_id = re.match(r"^([0-9A-F]{32})(?:-(\d+))?$", tgt_up)
+        if m_id:
+            tgt_guid = m_id.group(1)
+            tgt_ord = int(m_id.group(2)) if m_id.group(2) is not None else 0
+            guid_hits = [
+                host_idx
+                for host_idx, host_tr in rack_hosts
+                if any(p.guid.upper() == tgt_guid for p in host_tr.plugin_chain)
+            ]
+            if guid_hits:
+                return guid_hits[min(tgt_ord, len(guid_hits) - 1)]
+        # Pass 2b: exact display name match (SX-style routeName)
+        tgt_low = tgt.lower()
+        for host_idx, host_tr in rack_hosts:
+            if host_tr.name.strip().lower() == tgt_low:
+                return host_idx
+
+    if len(rack_hosts) == 1:
+        return rack_hosts[0][0]
+    m_low = re.sub(r"[^a-z0-9]+", "", midi_tr.name.lower())
+    best: tuple[int, int] | None = None
+    for host_idx, host_tr in rack_hosts:
+        cands = [host_tr.name] + [p.name for p in host_tr.plugin_chain if p.is_instrument]
+        for cand in cands:
+            c_low = re.sub(r"[^a-z0-9]+", "", cand.lower())
+            if len(c_low) >= 2 and c_low in m_low:
+                score = len(c_low)
+                if best is None or score > best[0]:
+                    best = (score, host_idx)
+    if best is not None:
+        return best[1]
+    return rack_hosts[0][0]
 
 
 def parse_cpr(path: str | Path) -> ProjectIR:
@@ -1282,18 +2123,29 @@ def parse_cpr(path: str | Path) -> ProjectIR:
     tracks: list[Track] = []
     clip_registry: dict[str, AudioClipRef] = {}
     clip_by_ref: dict[int, AudioClipRef] = {}
+    auto_track_by_ref: dict[int, ArchNode] = {}
+    audio_index = _build_local_audio_index(cpr_path.parent)
     ref_sz = 8 if arr_sec.is_64bit else 4
     for cnode in nodes:
         if cnode.cls == "PAudioClip":
-            cref = _parse_audio_clip(data, cnode, cpr_path.parent)
+            cref = _parse_audio_clip(data, cnode, cpr_path.parent, audio_index=audio_index)
             clip_registry[cref.name] = cref
             clip_by_ref[cnode.start - bstart - ref_sz] = cref
             clip_by_ref[cnode.tag - bstart] = cref
             clip_by_ref[cnode.tag - bstart + ref_sz] = cref
+        elif cnode.cls == "MAutomationTrack":
+            auto_track_by_ref[cnode.start - bstart - ref_sz] = cnode
+            auto_track_by_ref[cnode.tag - bstart] = cnode
+            auto_track_by_ref[cnode.tag - bstart + ref_sz] = cnode
 
     master_plugins: list[PluginInstance] = []
     master_automations: list[AutomationLane] = []
+    master_vol_db = 0.0
+    master_mute = False
+    pending_multiout_links: list[tuple[Track, Track, int]] = []
+    rack_automations: list[AutomationLane] = []
     bus_uid_to_name = _collect_bus_uid_map(data, nodes)
+    sidechain_uid_to_dest = _collect_sidechain_bus_map(data, nodes)
     top_tlist = next((n for n in nodes if n.cls == "MTrackList"), None)
     if top_tlist is not None:
         _parse_track_list(
@@ -1307,21 +2159,30 @@ def parse_cpr(path: str | Path) -> ProjectIR:
             clip_by_ref=clip_by_ref,
             sec_to_tick=sec_to_tick,
             bus_uid_to_name=bus_uid_to_name,
+            sidechain_uid_to_dest=sidechain_uid_to_dest,
+            audio_index=audio_index,
+            auto_track_by_ref=auto_track_by_ref,
+            pending_multiout_links=pending_multiout_links,
+            rack_automations_out=rack_automations,
         )
-        master_plugins, master_automations = _extract_master_bus(data, top_tlist, sec_to_tick=sec_to_tick)
+        master_plugins, master_automations, master_vol_db, master_mute = _extract_master_bus(
+            data,
+            top_tlist,
+            sec_to_tick=sec_to_tick,
+            auto_track_by_ref=auto_track_by_ref,
+            is_64bit=arr_sec.is_64bit,
+        )
     else:
         warnings.append("No top-level MTrackList node found in Arrangement1")
 
-    # Cubase may store Stereo Out master bus inserts inside the 'Devices' section;
-    # scope strictly to the 'Stereo Out' sub-region to avoid pulling Control Room monitor plugins.
+    # Cubase may store Stereo Out master bus inserts and VST Instrument Rack inside the 'Devices' section;
+    # scope Stereo Out strictly to its sub-region to avoid pulling Control Room or Rack plugins onto Master Bus.
     dev_sec = next((s for s in sections if s.name == "Devices"), None)
     if dev_sec is not None and dev_sec.arch_size > 0:
         dstart = dev_sec.arch_body_offset or (dev_sec.arch_offset + (12 if dev_sec.is_64bit else 8))
         dev_blob = data[dstart : dstart + dev_sec.arch_size]
         so_idx = dev_blob.find(b"Stereo Out\x00")
         if so_idx >= 0:
-            # Stop strictly at Stereo Out channel footer ('OutputChannel') or next channel/Control Room
-            # so VST Instrument Rack channels serialized later in Devices never leak onto Master Bus
             name_anchor = (
                 b"\x00\x00\x00\x05Name\x00"
                 b"\x00\x02\x00\x06\x00\x00\x00\x01"
@@ -1333,7 +2194,13 @@ def parse_cpr(path: str | Path) -> ProjectIR:
                 if (pos := dev_blob.find(kw, so_idx + 11)) > so_idx
             ]
             so_end = min(end_markers) if end_markers else min(len(dev_blob), so_idx + 512 * 1024)
-            dev_plugs = _extract_plugins_from_blob(dev_blob[so_idx:so_end], track_is_instrument=False)
+            so_seg = dev_blob[so_idx:so_end]
+            if abs(master_vol_db) < 1e-4 and not master_mute:
+                dev_m = _extract_mixer_and_plugins_from_blob(so_seg, track_is_instrument=False)
+                if abs(float(dev_m.get("volume_db", 0.0))) > 1e-4:
+                    master_vol_db = float(dev_m["volume_db"])
+                master_mute = master_mute or bool(dev_m.get("mute", False))
+            dev_plugs = _extract_plugins_from_blob(so_seg, track_is_instrument=False)
             existing_keys = {
                 (
                     p.guid,
@@ -1352,11 +2219,175 @@ def parse_cpr(path: str | Path) -> ProjectIR:
                     master_plugins.append(dp)
                     existing_keys.add(dk)
 
-    sample_rate = 48000
-    for clip in clip_registry.values():
-        if clip.sample_rate in (44100.0, 48000.0, 88200.0, 96000.0, 192000.0):
-            sample_rate = int(clip.sample_rate)
-            break
+        # Extract VST Instrument Rack hosts when MIDI tracks or Rack folder automations exist
+        has_midi_tracks = any(t.kind == "midi" for t in tracks)
+        if has_midi_tracks or rack_automations:
+            rack_tracks, rack_multiout_links = _extract_synth_rack_tracks(
+                dev_blob,
+                bus_uid_to_name=bus_uid_to_name,
+                sidechain_uid_to_dest=sidechain_uid_to_dest,
+            )
+            if rack_tracks:
+                base_idx = len(tracks)
+                tracks.extend(rack_tracks)
+                pending_multiout_links.extend(rack_multiout_links)
+                if has_midi_tracks:
+                    rack_hosts = [
+                        (base_idx + i, rt) for i, rt in enumerate(rack_tracks) if rt.kind == "instrument"
+                    ]
+                    for tr in tracks[:base_idx]:
+                        if tr.kind == "midi" and (tr.midi_parts or tr.midi_target_id):
+                            host_idx = _match_midi_track_to_rack_host(tr, rack_hosts)
+                            if host_idx is not None:
+                                # Route MIDI-only (src_chan=-1); map target channel when MMidiTrack specifies 0..15
+                                midi_flags = ((tr.midi_channel + 1) << 5) if tr.midi_channel is not None else 0
+                                tr.main_send = False
+                                tr.sends.append(
+                                    SendRoute(
+                                        dest_name=tracks[host_idx].name,
+                                        level_db=0.0,
+                                        pre_fader=False,
+                                        enabled=True,
+                                        src_chan=-1,
+                                        dst_chan=0,
+                                        midi_flags=midi_flags,
+                                        dest_track_index=host_idx,
+                                    )
+                                )
+
+    # Attach any collected VST Instruments folder automations to matching instrument host tracks
+    if rack_automations:
+        inst_hosts = [t for t in tracks if t.kind == "instrument" and any(p.is_instrument for p in t.plugin_chain)]
+        for lane in rack_automations:
+            if lane.param_type != "vst_param":
+                continue
+            target: Track | None = None
+            if lane.plugin_guid:
+                target = next(
+                    (
+                        t
+                        for t in inst_hosts
+                        if any(p.guid.upper() == lane.plugin_guid.upper() for p in t.plugin_chain)
+                    ),
+                    None,
+                )
+            if target is None and ":" in lane.param_name:
+                slot_lbl = lane.param_name.split(":", 1)[0].strip().lower()
+                if slot_lbl:
+                    m_ord = re.match(r"^(.+?)\s*(\d+)$", slot_lbl)
+                    base_lbl = m_ord.group(1).strip() if m_ord else slot_lbl
+                    ord_idx = max(0, int(m_ord.group(2)) - 1) if m_ord else 0
+                    matched_hosts = [
+                        t
+                        for t in inst_hosts
+                        if (
+                            slot_lbl in t.name.lower()
+                            or base_lbl in t.name.lower()
+                            or any(
+                                slot_lbl in p.name.lower()
+                                or base_lbl in p.name.lower()
+                                or (len(p.name.strip()) >= 2 and p.name.strip().lower() in slot_lbl)
+                                for p in t.plugin_chain
+                                if p.is_instrument
+                            )
+                        )
+                    ]
+                    if matched_hosts:
+                        target = matched_hosts[min(ord_idx, len(matched_hosts) - 1)]
+            if target is not None:
+                if not lane.plugin_guid:
+                    inst_p = next((p for p in target.plugin_chain if p.is_instrument), None)
+                    if inst_p is not None:
+                        lane.plugin_guid = inst_p.guid
+                target.automations.append(lane)
+
+    # Resolve global track indices for all multi-out instrument host -> sub-output stereo channel routes
+    if pending_multiout_links:
+        idx_by_id = {id(tr): i for i, tr in enumerate(tracks)}
+        for host_tr, sub_tr, out_i in pending_multiout_links:
+            sub_idx = idx_by_id.get(id(sub_tr))
+            if sub_idx is None:
+                continue
+            src_ch = out_i * 2
+            if src_ch + 2 > host_tr.num_channels:
+                continue
+            host_tr.sends.append(
+                SendRoute(
+                    dest_name=sub_tr.name,
+                    level_db=0.0,
+                    pre_fader=False,
+                    enabled=True,
+                    src_chan=src_ch,
+                    dst_chan=0,
+                    midi_flags=31,  # Audio-only multi-out tap (no MIDI forwarded to sub-output)
+                    dest_track_index=sub_idx,
+                )
+            )
+
+    # Resolve Track Output Bus Routing -> Group/FX bus tracks (OutputBusValue -> MAINSEND 0 + unity AUXRECV)
+    bus_idx_by_uid: dict[int, int] = {
+        tr.bus_uid: i
+        for i, tr in enumerate(tracks)
+        if tr.bus_uid is not None and tr.kind in ("group", "fx")
+    }
+    if bus_idx_by_uid:
+        def _would_cycle(src_i: int, dst_i: int) -> bool:
+            cur: int | None = dst_i
+            seen = {src_i}
+            while cur is not None:
+                if cur in seen:
+                    return True
+                seen.add(cur)
+                nxt_uid = tracks[cur].output_bus_uid
+                cur = bus_idx_by_uid.get(nxt_uid) if nxt_uid is not None else None
+            return False
+
+        for src_i, tr in enumerate(tracks):
+            if tr.kind in ("folder", "midi") or tr.output_bus_uid is None:
+                continue
+            dst_i = bus_idx_by_uid.get(tr.output_bus_uid)
+            if dst_i is None or dst_i == src_i or _would_cycle(src_i, dst_i):
+                continue
+            # Route main audio output exclusively to the target Group/FX bus
+            tr.main_send = False
+            tr.sends.append(
+                SendRoute(
+                    dest_name=tracks[dst_i].name,
+                    level_db=0.0,
+                    pre_fader=False,
+                    enabled=True,
+                    src_chan=0,
+                    dst_chan=0,
+                    midi_flags=31,  # Audio-only bus routing
+                    dest_track_index=dst_i,
+                )
+            )
+
+    # Bump destination track channel count (>= 4) for any resolved sidechain receives (dst_chan >= 2)
+    name_to_tr_idx: dict[str, int] = {}
+    for i, tr in enumerate(tracks):
+        key = tr.name.strip().lower()
+        if key and (key not in name_to_tr_idx or tr.kind in ("group", "fx")):
+            name_to_tr_idx[key] = i
+    for tr in tracks:
+        for snd in tr.sends:
+            if not snd.enabled or not snd.is_sidechain:
+                continue
+            dst_i = snd.dest_track_index
+            if dst_i is None:
+                dst_i = name_to_tr_idx.get(snd.dest_name.strip().lower())
+                if dst_i is not None:
+                    snd.dest_track_index = dst_i
+            if dst_i is not None and 0 <= dst_i < len(tracks):
+                tracks[dst_i].num_channels = max(tracks[dst_i].num_channels, 4)
+
+    # Project sample rate: prefer authoritative Cubase header AudioSampleRate -> Float, then AudioClip fallback
+    sample_rate = _extract_project_sample_rate(data) or 48000
+    if sample_rate == 48000 and _extract_project_sample_rate(data) is None:
+        for clip in clip_registry.values():
+            if clip.sample_rate in (44100.0, 48000.0, 88200.0, 96000.0, 192000.0):
+                sample_rate = int(clip.sample_rate)
+                break
 
     cls_set = {n.cls for n in nodes}
     if "ElastiquePreset" in cls_set or "MHitPointEvent" in cls_set:
@@ -1374,6 +2405,8 @@ def parse_cpr(path: str | Path) -> ProjectIR:
         time_sigs=time_sigs,
         markers=markers,
         tracks=tracks,
+        master_volume_db=master_vol_db,
+        master_mute=master_mute,
         master_plugins=master_plugins,
         master_automations=master_automations,
         warnings=warnings,

@@ -19,10 +19,11 @@ cubase2reaper inspect "<file.cpr>" --refs
 # Single-file offline conversion (writes .rpp plus .report.json and .report.md)
 cubase2reaper convert "<file.cpr>" -o "<out.rpp>"
 cubase2reaper convert "<file.cpr>" -o "<out.rpp>" --export-mid "<out.mid>"
+cubase2reaper convert "<file.cpr>" -o "<out.rpp>" --plugin-map "<map.yaml>" --relative-audio
 cubase2reaper convert "<file.cpr>" -o "<out.rpp>" --no-vst-state
 
 # Recursive parallel batch conversion (use -o <out_dir> to keep source folders clean)
-cubase2reaper batch "<input_dir>" -o "<output_dir>" --skip-existing -j 4
+cubase2reaper batch "<input_dir>" -o "<output_dir>" --skip-existing --relative-audio -j 4
 cubase2reaper batch "<input_dir>" --dry-run -j 8
 ```
 
@@ -56,5 +57,5 @@ cubase2reaper verify-audio "<cubase_ref.wav>" "<reaper_out.wav>" --gate L3 --max
 
 ## 3. Coverage and Boundaries
 
-- **Migrated**: 32-bit `RIFF` / 64-bit `RIF2` containers, nested folders, UTF-8 names, step and linear tempo ramps, time signatures, markers, MIDI parts (notes, channels, mute flags, CC, pitch bend, program change, SysEx, part offsets, linear timebase), audio events (pool paths, source offset, gain, fades, mute), mixer faders/pan/solo/mute, VST3 instruments and inserts (FUID + `IPluginCompatibility` / `moduleinfo.json` redirects, Ample v3-to-v4 `VC2!` unwrapping, Xfer `OTT` `kIsBypass` quirk, `VST3i -> VST3` ordering, `Stereo Out` master bus scoping), FX/Group bus `<AUXRECV>` sends, and volume/pan/mute automation envelopes.
+- **Migrated**: 32-bit `RIFF` / 64-bit `RIF2` containers, project header `AudioSampleRate`, nested folders, UTF-8 names, step/linear tempo ramps & Fixed Tempo mode (`modeFlag == 1`), time signatures, markers, MIDI parts (notes, channels, mute flags, CC, pitch bend, program change, Channel/Poly Aftertouch, SysEx `<X>`, part offsets, linear timebase), audio events (recursive local pool resolution, `--relative-audio`, source offset, gain, fade duration & curve shape, mute), mixer faders (exact calibrated taper + Cubase 5 fallback), Pre-Gain (`<VOLENV>`), Phase Invert (`IPHASE 1`), Standard & Combined Panner (`PANMODE 6`), Master static volume/mute, Group vs FX buses & `OutputBusValue` Group routing (`MAINSEND 0`), `SendFolder` `<AUXRECV>` + `<AUXVOLENV>`/`<AUXMUTEENV>`, Sidechain (`NCHAN 4` + `dst_chan=2`), Multi-out VSTi sub-tracks, VST Instrument Rack exact `IDString` & MIDI channel routing, VST3 & VST2 plugins (FUID + `.dll` uniqueID + `IPluginCompatibility`/`moduleinfo.json` + `--plugin-map` overrides, Ample `VC2!` & VST2 `FBCh` unwrapping, Xfer `OTT` `kIsBypass`, `<PARMENV -1:<Vst::ParamID>>` with `shtE` back-ref resolution, `VST3i/VSTi -> FX` ordering, `Stereo Out` scoping), and volume/pan/mute automation envelopes.
 - **Reported in `skipped_features`**: AudioWarp / Elastique time-stretch, VariAudio, Chord Track metadata, and closed-source Steinberg channel-strip modules.

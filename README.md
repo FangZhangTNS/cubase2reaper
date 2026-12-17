@@ -18,8 +18,8 @@ uv run cubase2reaper batch "path/to/cubase_library" -o "path/to/reaper_out" --sk
 
 | Command | Purpose |
 |---|---|
-| `cubase2reaper convert <file.cpr> [-o out.rpp] [--export-mid out.mid] [--no-vst-state] [--no-report]` | Convert a single `.cpr` offline to `.rpp` plus `.report.json`/`.md` |
-| `cubase2reaper batch <in_dir> [-o out_dir] [--skip-existing] [-j N] [--dry-run]` | Parallel recursive batch conversion with per-file error isolation and `batch_summary.json`/`.md` |
+| `cubase2reaper convert <file.cpr> [-o out.rpp] [--export-mid out.mid] [--plugin-map map.yaml] [--relative-audio] [--no-vst-state] [--no-report]` | Convert a single `.cpr` offline to `.rpp` plus `.report.json`/`.md` |
+| `cubase2reaper batch <in_dir> [-o out_dir] [--skip-existing] [--plugin-map map.yaml] [--relative-audio] [-j N] [--dry-run]` | Parallel recursive batch conversion with per-file error isolation and `batch_summary.json`/`.md` |
 | `cubase2reaper inspect <file.cpr> [--refs]` | Read-only structural dump (Cubase version, sections, classes, UTF-8 track names, local reference assets) |
 | `cubase2reaper verify-midi <ref.mid> <cand.mid> [--ppq 480] [--tick-tol 1]` | Canonical cross-PPQ MIDI SHA-256 hash and per-note alignment check |
 | `cubase2reaper verify-audio <ref.wav> <cand.wav> [--gate L1\|L2\|L3] [--max-lag-sec 1.0]` | PCM SHA-256, FFT lag correlation, null-test residual (dBFS), Pearson `r`, and EBU R128 LUFS check |
@@ -34,17 +34,19 @@ uv run cubase2reaper batch "path/to/cubase_library" -o "path/to/reaper_out" --sk
 - `C2R_REAPER_VST_INI`: override path to `reaper-vstplugins64.ini`
 - `C2R_REAPER_WINDOW_MODE`: default Windows launch mode (`hidden`, `minimized`, or `normal`; defaults to `hidden` via isolated Win32 desktop `CreateDesktopW`)
 - `C2R_VST_INVENTORY`: override path to JSON VST3 inventory fallback
+- `C2R_PLUGIN_MAP`: optional YAML/JSON file remapping legacy plugin GUIDs or names to installed target plugins
 - `C2R_CUBASE_EXE` / `C2R_YKMS_DIR`: override Cubase executable and `yoka-cubase-mcp` directory
 
 ## Supported Scope & Known Limitations
 
 - **Supported**:
-  - 32-bit `RIFF` and 64-bit `RIF2` `.cpr` containers with O(1) leaf-skip ARCH tree parsing.
-  - Nested `MFolderTrack` hierarchies, UTF-8 track/part/marker/file names, tempo tracks (22-byte `>fddH` step and linear ramps), time signatures, and markers.
-  - Byte-exact `MMidiPart` decoding (notes, channels, mute flags, CC, pitch bend, program change, SysEx, curve objects, part offsets, linear timebase).
-  - `MAudioEvent` with pool path resolution, source offset, gain, fades (`MFadeIn`/`MFadeOut`), and inline or ARCH-offset `PAudioClip` references.
-  - Mixer faders (dB), balance pan, solo/mute, FX/Group bus `Bus UID` resolution and `SendFolder` `<AUXRECV>` routing, track and master volume/pan/mute automation envelopes (with REAPER polarity conversion).
-  - Third-party VST3 instruments and insert FX (32-hex FUID resolution against REAPER `reaper-vstplugins64.ini` + Steinberg `vst3plugins.xml` + `IPluginCompatibility` / `moduleinfo.json` redirects, Ample Sound v3-to-v4 `VC2!` unwrapping, Xfer `OTT` `kIsBypass` handling, Base64 `audioComponent`/`editController` state chunks, `VST3i -> VST3` chain ordering, and `Stereo Out` master bus scoping).
+  - 32-bit `RIFF` and 64-bit `RIF2` `.cpr` containers with O(1) leaf-skip ARCH tree parsing and authoritative `AudioSampleRate` header extraction.
+  - Nested `MFolderTrack` hierarchies, UTF-8 track/part/marker/file names, tempo tracks (22-byte `>fddH` step and linear ramps, plus Cubase Fixed/"Rehearsal" Tempo `modeFlag == 1`), time signatures, and markers.
+  - Byte-exact `MMidiPart` decoding (notes, channels, mute flags, CC, pitch bend, program change, Channel/Poly Aftertouch, SysEx `<X>`, curve objects, part offsets, linear timebase).
+  - `MAudioEvent` with recursive local pool resolution, optional `--relative-audio`, source offset, gain, fades (`MFadeIn`/`MFadeOut` duration + curve shape), and inline or ARCH-offset `PAudioClip` references.
+  - Mixer faders (exact calibrated Cubase fader taper `< 1e-6 dB`, including Cubase 5 `AnchorValue == 0` fallback), channel Pre-Gain (`InputGain` -> REAPER Pre-FX `<VOLENV>`), Phase Invert (`InputPhase` -> `IPHASE 1`), `Standard Panner` & `Stereo Combined Panner` (`PANMODE 6`), solo/mute, and Master Bus static `MASTER_VOLUME` / `MASTERMUTESOLO`.
+  - Routing & Buses: `GroupChannel` vs `FX` bus distinction, Track `OutputBusValue` -> Group Bus routing (`MAINSEND 0` + cycle-safe unity `<AUXRECV>`), `SendFolder` `<AUXRECV>` sends with `<AUXVOLENV>` / `<AUXMUTEENV>` automation, VST3 Sidechain routing (`Sidechain Bus Id 0` -> `NCHAN 4` + `dst_chan=2` + 4-in VST pin matrix), Multi-out VSTi splitting (`Output Channels` / `Output Index` -> `NCHAN` + `instrument_out` sub-tracks), and VST Instrument Rack (`Devices -> Synth Rack` + exact `MMidiTrack` target `IDString` & MIDI channel routing).
+  - Third-party VST3 & VST2 instruments and insert FX (32-hex FUID + REAPER `.dll` VST2 uniqueID lookup + Steinberg `vst3plugins.xml` + `IPluginCompatibility` / `moduleinfo.json` redirects + optional `--plugin-map` overrides, Ample Sound v3-to-v4 `VC2!` unwrapping, Cubase `VstW`/`FBCh` -> REAPER VST2 3-block chunk transcoding, Xfer `OTT` `kIsBypass` handling, Base64 `audioComponent`/`editController` state chunks, `<PARMENV -1:<Vst::ParamID>>` plugin parameter automation with slot disambiguation & `shtE` back-reference resolution, `VST3i -> VST3` chain ordering, and `Stereo Out` master bus scoping).
 - **Explicitly not migrated (reported in `skipped_features`)**: AudioWarp / Elastique time-stretch, VariAudio pitch edits, Chord Track metadata, and closed-source Steinberg channel-strip modules.
 - **Async-loading samplers**: Instruments that load sample libraries asynchronously after plugin instantiation (such as Ample Sound v4 or large Kontakt libraries) should pass `--preload-wait <seconds>` (e.g. `6` to `15`) when rendering via `reaper-audit --with-vst --out-wav`.
 - **REAPER evaluation builds**: Unregistered REAPER builds display an evaluation dialog on cold `-newinst` launch; pass `--reuse-instance` against an open REAPER session or use a licensed REAPER installation for unattended runs.

@@ -19,13 +19,16 @@ def _summarize_plugins(plugins: list[PluginInstance], catalog: VstCatalog) -> li
     for p in ordered:
         entry = catalog.resolve(p.guid, p.name, is_instrument_hint=p.is_instrument)
         matched_local = entry.fourid != 0
+        redirected = matched_local and bool(p.guid) and entry.guid.upper() != p.guid.strip().upper()
         out.append(
             {
                 "cubase_name": p.name,
                 "guid": p.guid,
                 "reaper_vst": entry.rpp_vst_name,
                 "dll": entry.dll_name,
+                "format": "VST2" if entry.is_vst2 else "VST3",
                 "matched_reaper_cache": matched_local,
+                "redirected": redirected,
                 "is_instrument": entry.is_instrument,
                 "bypass": p.bypass,
                 "component_state_bytes": len(p.component_state),
@@ -51,6 +54,17 @@ def build_conversion_report(
         sum(len(lane.points) for t in project.tracks for lane in t.automations)
         + sum(len(lane.points) for lane in project.master_automations)
     )
+    multi_out_tracks = sum(1 for t in project.tracks if t.kind == "instrument_out")
+    group_tracks = sum(1 for t in project.tracks if t.kind == "group")
+    sidechain_routes = sum(1 for t in project.tracks for s in t.sends if s.is_sidechain and s.enabled)
+    output_bus_routed_tracks = sum(1 for t in project.tracks if not t.main_send and t.kind not in ("folder", "midi"))
+    vst_param_lanes = (
+        sum(1 for t in project.tracks for lane in t.automations if lane.param_type == "vst_param")
+        + sum(1 for lane in project.master_automations if lane.param_type == "vst_param")
+    )
+    send_auto_lanes = sum(
+        1 for t in project.tracks for lane in t.automations if lane.param_type in ("send_level", "send_mute")
+    )
 
     missing_audio: list[str] = []
     for t in project.tracks:
@@ -73,7 +87,10 @@ def build_conversion_report(
             "midi_cc": sum(len(p.ccs) for p in t.midi_parts),
             "audio_events": len(t.audio_events),
             "sends": len(t.sends),
+            "num_channels": t.num_channels,
+            "output_index": t.output_index,
             "automation_points": sum(len(a.points) for a in t.automations),
+            "vst_param_lanes": sum(1 for a in t.automations if a.param_type == "vst_param"),
             "plugins": _summarize_plugins(t.plugin_chain, cat),
         }
         for i, t in enumerate(project.tracks)
@@ -97,6 +114,14 @@ def build_conversion_report(
         "total_plugins": total_plugins,
         "total_sends": total_sends,
         "total_automation_points": total_auto_points,
+        "group_tracks": group_tracks,
+        "output_bus_routed_tracks": output_bus_routed_tracks,
+        "sidechain_routes": sidechain_routes,
+        "multi_out_tracks": multi_out_tracks,
+        "vst_param_lanes": vst_param_lanes,
+        "send_auto_lanes": send_auto_lanes,
+        "master_volume_db": round(project.master_volume_db, 2),
+        "master_mute": project.master_mute,
         "master_plugins": _summarize_plugins(project.master_plugins, cat),
         "missing_audio_files": sorted(set(missing_audio)),
         "warnings": project.warnings,
@@ -121,7 +146,7 @@ def write_conversion_reports(
         f"- **Source**: `{rep['source_cpr']}` ({rep['cubase_version'] or 'Unknown version'})",
         f"- **Output**: `{rep['output_rpp']}`",
         f"- **Project**: `{rep['sample_rate']} Hz` | `{rep['initial_bpm']} BPM` ({rep['tempo_points']} tempo pts) | `{rep['track_count']}` tracks",
-        f"- **Content**: `{rep['total_midi_parts']}` MIDI parts (`{rep['total_midi_notes']}` notes, `{rep['total_midi_cc']}` CC) | `{rep['total_audio_events']}` audio events | `{rep['total_plugins']}` VST3 plugins | `{rep['total_sends']}` sends | `{rep['total_automation_points']}` auto pts",
+        f"- **Content**: `{rep['total_midi_parts']}` MIDI parts (`{rep['total_midi_notes']}` notes, `{rep['total_midi_cc']}` CC) | `{rep['total_audio_events']}` audio events | `{rep['total_plugins']}` VST plugins | `{rep['total_sends']}` sends (`{rep['sidechain_routes']}` sidechain) | `{rep['group_tracks']}` group buses (`{rep['output_bus_routed_tracks']}` routed tracks) | `{rep['total_automation_points']}` auto pts (`{rep['vst_param_lanes']}` VST param, `{rep['send_auto_lanes']}` send auto) | `{rep['multi_out_tracks']}` multi-out sub-tracks",
         "",
         "## Tracks",
         "",

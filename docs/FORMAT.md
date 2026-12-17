@@ -29,7 +29,7 @@ Because every concrete instance carries an explicit `body_size`, the entire `Arr
   - `MFolderTrack` -> nested `MTrackList` (localized system I/O buses such as `"Input/Output Channels"` and its CJK/DE equivalents are skipped when emitting musical tracks).
   - `MInstrumentTrackEvent` / `MMidiTrackEvent` -> `MListNode` (starts with UTF-8 track name + child `MMidiPartEvent`s) + `MInstrumentTrack` / `MMidiTrack` (mixer & plugin state).
   - `MAudioTrackEvent` -> `MListNode` (UTF-8 track name + child `MAudioEvent`s) + `MAudioTrack` (mixer & plugin state).
-  - `MTempoTrackEvent`: `u32_be count`, followed by `count` entries at **22-byte stride** (`>fddH`): `f32_be seconds_per_beat` (`BPM = 60 / spb`), `f64_be time_sec`, `f64_be tick_pos` (480 PPQ), `u16_be curve` (`0` = step/jump, `1` = linear ramp).
+  - `MTempoTrackEvent`: `u32_be count`, followed by `count` entries at **22-byte stride** (`>fddH`): `f32_be seconds_per_beat` (`BPM = 60 / spb`), `f64_be time_sec`, `f64_be tick_pos` (480 PPQ), `u16_be curve` (`0` = step/jump, `1` = linear ramp). Immediately after the table sits `f32_be fixedModeBPM` + `u16_be modeFlag` (`modeFlag == 1` enables Fixed/"Rehearsal" Tempo overriding the inactive point list).
   - `MSignatureTrackEvent`: `u32_be count`, followed by `count` entries at **16-byte stride** (`>IHHQ`): `u32_be tick_480ppq`, `u16_be numerator`, `u16_be denominator`, `8B` flags/pad.
 
 ## 4. `MMidiPartEvent` & `MMidiPart` Binary Event Stream (Verified 100% Byte-Exact)
@@ -64,22 +64,30 @@ Because every concrete instance carries an explicit `body_size`, the entire `Arr
 
 ## 6. Named-Record Mixer Grammar (Big-Endian)
 
-Inside `MInstrumentTrack` / `MAudioTrack`:
+Inside `MInstrumentTrack` / `MAudioTrack` / `MDeviceTrackEvent`:
 - `Name -> String`: UTF-8 channel name.
-- `Volume -> AnchorValue`: fader level directly in dB (`Value == 0.0` indicates `-inf dB`).
-- `Solo` / `Mute`: `i64` boolean flags.
-- `Panner -> audioComponent`: when a compact balance blob (`8..64` bytes), first two `f32_le` values in `[0.0, 1.0]` represent pan (`0.5` = center).
+- `Volume -> {Value, AnchorValue}`: `AnchorValue` is fader level directly in dB (`Value <= 0.0` indicates `-inf dB`). Cubase 5 leaves `AnchorValue == 0.0` and encodes the fader in `Value` using the calibrated piecewise-linear-in-gain taper (`32767 -> 2.0`, `25856 -> 1.0`, `18688 -> 0.5`, `0 -> 0.0`, accurate to `< 1e-6 dB`).
+- `InputGain -> Value`: Pre-Gain slider (`0..32767`, neutral `16383.5 = 0 dB`, linear `-48..+48 dB`), emitted as REAPER Pre-FX `<VOLENV>`.
+- `InputPhase`: `i64` boolean (`!= 0` -> REAPER `IPHASE 1`).
+- `Solo` / `Mute` / `SoloFlag`: `i64` boolean flags (`SoloFlag & 1` = channel muted).
+- `Panner -> audioComponent`: 20-byte little-endian blob (`<ffIII`): `Standard Panner` uses `p0` (`0.0=L .. 0.5=C .. 1.0=R`); `Stereo Combined Panner` uses `(p0, p1)` as Dual Pan L/R bounds (REAPER `PANMODE 6`).
+- `OutputBusValue -> Value`: `i64` target Group/Output Bus UID. When pointing to a `GroupChannel` bus (`MDeviceTrackEvent` containing `GroupChannel`), the track disables `MAINSEND 0 0` and routes unity audio-only (`midi_flags=31`) to that Group track.
+- `AudioSampleRate -> Float`: `f64_be` authoritative project sample rate in Hz.
+- Named-record container types also include `0x0014` (owned inline object), `0x0015` (object reference), and `0x00C9` (owned-object list).
 
-## 7. VST3 Plugins, State Chunks & Automation (Verified in M2)
+## 7. VST3/VST2 Plugins, Multi-Out, Synth Rack, Sidechain & Automation
 
 - Inside `MInstrumentTrack`, `MAudioTrack`, and `Stereo Out` (`MDeviceTrackEvent`):
-  - `Plugin UID -> GUID`: 32-character uppercase hex Steinberg VST3 ClassID (FUID), matching both `%APPDATA%\Steinberg\Cubase *_64\Cubase Pro VST3 Cache\vst3plugins.xml` (`<cid>`) and REAPER's `reaper-vstplugins64.ini` (`{<FUID>}`).
-  - `Plugin Name`: instance label (may be renamed by the user; resolve authoritative plugin name & `Instrument` vs `Fx` category via FUID).
-  - `audioComponent` (`00 02 00 07` raw blob): standard VST3 `IComponent::getState()` binary stream (e.g. `VstW...CcnK...` or native VST3 state); directly transcodable into REAPER `<VST>` Base64 `data_con` + `data_chunk`.
+  - `Plugin UID -> GUID`: 32-character uppercase hex Steinberg VST3 ClassID (FUID), matching both `%APPDATA%\Steinberg\Cubase *_64\Cubase Pro VST3 Cache\vst3plugins.xml` (`<cid>`) and REAPER's `reaper-vstplugins64.ini` (`{<FUID>}`). Legacy VST2 wrapper FUIDs (`565354` + 4B uniqueID + lowercased name) also resolve against installed REAPER VST2 `.dll` entries via uniqueID.
+  - `Plugin Name` / `Original Plugin Name`: plugin identity; `IDString` carries the disambiguated `<FUID>-<N>` instance key used by `MMidiTrack` Rack routing.
+  - `audioComponent` (`00 02 00 07` raw blob): standard VST3 `IComponent::getState()` stream (transcoded into REAPER `<VST>` Base64 `data_con` + `data_chunk`), or `VstW` + `CcnK`/`FBCh` VST2 bank unwrapped into REAPER's 3-block VST2 `<VST>` payload. Always emit minimal `data_con` + `data_chunk` even without saved state so REAPER instantiates full plugin parameters and pin routing.
   - `editController` (`00 02 00 07` raw blob): optional VST3 `IEditController::getState()` stream.
+  - `Sidechain Bus Id 0` (`i64`): plugin auxiliary sidechain bus UID. A `SendFolder -> Slot` whose `Output.Value` matches this UID maps to a 4-channel sidechain receive (`NCHAN 4`, `AUXRECV ... dst_chan=2`, `midi_flags=31`, plugin `num_inputs=4`).
+  - **Multi-out VSTi (`Output Channels` / `Output Index`)**: `Output Index > 0` sub-channels split into `instrument_out` tracks with isolated FX/sends; host track sets `NCHAN = (max_out_idx + 1) * 2` and routes each stereo pair `src_chan = out_idx * 2` audio-only (`midi_flags=31`).
+  - **VST Instrument Rack (`Devices -> Synth Rack`)**: Each Rack slot's synth is the last non-stock `Plugin UID` preceding its `Output Channels` block. `MMidiTrack` headers (`u16 conn_type, lpstr target_id, 3..4B pad, lpstr port, ..., u32 midi_ch`) bind each MIDI track 1:1 to its exact Rack instance (`IDString`) and target MIDI channel (`midi_flags = (ch + 1) << 5` or `0` for `0xFFFFFFFF` Any).
   - **Mirror slots & Synth Slot**: `MInstrumentTrack` serializes dual mirror `InsertFolder` copies sharing identical `Slot.RuntimeID` (sandwiching the track instrument under `"Synth Slot\0"`, 105 bytes before its `Plugin UID`). Deduplicating by `(GUID, Slot.RuntimeID)` collapses nondeterministic plugin XMLs (AmpliTube / Waves) while preserving distinct multi-instance slots.
-  - **FX/Group Channels & Sends**: Non-system `MDeviceTrackEvent` nodes with `Bus UID` (`i64`) define FX/Group buses (`Name -> String` + insert FX chain); track `SendFolder -> Slot` entries with `On == 1` reference destinations via `Output.Value == Bus UID` and level via `Volume.AnchorValue` (dB), mapping to REAPER `<AUXRECV>`.
+  - **FX/Group Channels & Sends**: Non-system `MDeviceTrackEvent` nodes with `Bus UID` (`i64`) define `Group` (`GroupChannel`) or `FX` buses (`Name -> String` + insert FX chain); track `SendFolder -> Slot` entries with `On == 1` reference destinations via `Output.Value == Bus UID` and level via `Volume` (dB), mapping to REAPER `<AUXRECV>` (with slot-matched `<AUXVOLENV>` / `<AUXMUTEENV>`).
   - **Xfer OTT `kIsBypass` quirk**: When bypassed in Cubase, `OTT.vst3` (`565354586654546F7474000000000000`, 80-byte state) sets `float[19] == 1.0`, which outputs digital silence in REAPER unless host `BYPASS 1 0 0` is emitted.
-  - **Ordering caveat**: Cubase serializes track insert slots *before* the track's instrument synth slot. When emitting REAPER `<FXCHAIN>`, `VST3i` instruments must be sorted ahead of audio insert FX so track MIDI reaches the instrument first.
-- Automation: `MAutomationTrackEvent -> MAutoListNode -> MParamEvent` (18 bytes: `f64_be pos`, `f32_be normalized_value`, 6 bytes curve/flags; `MAutoListNode` at `+4` carries `u32_be timebase == 1` + `f64_be 1.0` when `pos` is in linear seconds). Track channel parameter lanes have `MAutomationTrack` (`size == 14`, `u32_be@+2 == 2`) with parameter ID in `tail[-10:-6]` (`0x0401` = Volume, `0x0403` = Mute). Note REAPER envelope polarity differences: `<PANENV2>` uses `+1.0 = Left / -1.0 = Right` (inverted vs `VOLPAN`), and `<MUTEENV>` uses `0.0 = Muted / 1.0 = Unmuted` with square shape `1` (inverted vs `MUTESOLO`).
+  - **Ordering caveat**: Cubase serializes track insert slots *before* the track's instrument synth slot. When emitting REAPER `<FXCHAIN>`, `VST3i`/`VSTi` instruments must be sorted ahead of audio insert FX so track MIDI reaches the instrument first.
+- Automation: `MAutomationTrackEvent -> MAutoListNode -> MParamEvent` (18 bytes: `f64_be pos`, `f32_be normalized_value`, 6 bytes curve/flags; `MAutoListNode` at `+4` carries `u32_be timebase == 1` + `f64_be 1.0` when `pos` is in linear seconds). Supports deduplicated `shtE` / bare-offset `MAutomationTrack` back-references. Channel lanes (`at_tag == 2`): `0x0401` Volume, `0x0403` Mute; path lanes (`at_tag == 7`): `Panner`, `Inserts\Slot[ N]\<FUID>` / `Slot\<FUID>` (`tail_pid = 4200 + Vst::ParamID` -> `<PARMENV -1:<ParamID>>`), and `Sends\Slot[ N]` (`0x1001` send level -> `<AUXVOLENV>`, `0x1000` send mute -> `<AUXMUTEENV>`). Note REAPER envelope polarity differences: `<PANENV2>` uses `+1.0 = Left / -1.0 = Right` (inverted vs `VOLPAN`), and `<MUTEENV>` / `<AUXMUTEENV>` use `0.0 = Muted / 1.0 = Unmuted` with square shape `1`.
 - Master Bus (`Devices` section): `Stereo Out` inserts end strictly at `OutputChannel` (or next `Name -> String` / `Control Room` boundary) so VST Instrument Rack slots serialized later in `Devices` never leak into `<MASTERFXLIST>`.

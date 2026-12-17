@@ -64,16 +64,22 @@ class VstCatalogEntry:
     guid: str  # 32 uppercase hex chars
     display_name: str
     is_instrument: bool
+    is_vst2: bool = False
 
     @property
     def rpp_vst_name(self) -> str:
-        prefix = "VST3i: " if self.is_instrument else "VST3: "
+        if self.is_vst2:
+            prefix = "VSTi: " if self.is_instrument else "VST: "
+        else:
+            prefix = "VST3i: " if self.is_instrument else "VST3: "
         if self.display_name.startswith(("VST3i:", "VST3:", "VSTi:", "VST:")):
             return self.display_name
         return f"{prefix}{self.display_name}"
 
     @property
     def rpp_id_token(self) -> str:
+        if self.is_vst2:
+            return f"{self.fourid}<{self.guid}>" if self.guid else str(self.fourid)
         return f"{self.fourid}{{{self.guid}}}"
 
 
@@ -93,12 +99,34 @@ def _discover_steinberg_vst3_xmls() -> list[Path]:
     return [p for p in found if p.is_file()]
 
 
+def _make_vst2_compat_guid(fourid: int, stem: str) -> str:
+    """Build Steinberg/REAPER 32-hex VST2-in-VST3 FUID: 'VST' + u32_be(fourid) + lower(stem)[:9], NUL-padded."""
+    raw = bytearray(16)
+    raw[0:3] = b"VST"
+    raw[3:7] = (fourid & 0xFFFFFFFF).to_bytes(4, "big")
+    clean = re.sub(r"[^a-z0-9 ]+", "", stem.replace("_", " ").lower()).encode("ascii", errors="ignore")[:9]
+    raw[7 : 7 + len(clean)] = clean
+    return raw.hex().upper()
+
+
+def _extract_vst2_fourid_from_guid(guid: str) -> int | None:
+    """Extract 4-byte VST2 uniqueID from a '565354...' ('VST' + 4CC + name) wrapper FUID."""
+    if len(guid) == 32 and guid.startswith("565354"):
+        try:
+            return int(guid[6:14], 16)
+        except ValueError:
+            return None
+    return None
+
+
 class VstCatalog:
-    """In-memory index of installed VST3 plugins keyed by 32-hex FUID and normalized name."""
+    """In-memory index of installed VST3 & VST2 plugins keyed by 32-hex FUID, VST2 fourid, and normalized name."""
 
     def __init__(self) -> None:
         self.by_guid: dict[str, VstCatalogEntry] = {}
         self.by_name: dict[str, VstCatalogEntry] = {}
+        self.by_vst2_fourid: dict[int, VstCatalogEntry] = {}
+        self.custom_remap: dict[str, str] = {}  # normalized source guid/name -> target guid/name
 
     @classmethod
     def load_default(
@@ -106,9 +134,10 @@ class VstCatalog:
         vst_ini: Path | None = DEFAULT_REAPER_VST_INI,
         studio_inventory: Path | None = DEFAULT_STUDIO_VST_INVENTORY,
         include_steinberg_cache: bool = True,
+        plugin_map: Path | None = None,
     ) -> VstCatalog:
         cat = cls()
-        # 1. REAPER caches first (exact fourid + REAPER underscore dll_name + display name)
+        # 1. REAPER caches first (exact fourid + REAPER dll_name + display name for both VST3 and VST2)
         seen_inis: set[Path] = set()
         candidates: list[Path] = []
         if vst_ini and vst_ini.is_file():
@@ -129,39 +158,93 @@ class VstCatalog:
         # 3. Studio inventory fallback
         if studio_inventory and studio_inventory.is_file():
             cat.load_studio_inventory(studio_inventory)
+        # 4. Optional user plugin remap table (explicit path or C2R_PLUGIN_MAP env var)
+        map_path = plugin_map or (Path(os.environ["C2R_PLUGIN_MAP"]) if os.environ.get("C2R_PLUGIN_MAP") else None)
+        if map_path and map_path.is_file():
+            cat.load_plugin_map(map_path)
         return cat
+
+    def load_plugin_map(self, map_path: Path) -> int:
+        """Load optional JSON/YAML mapping from legacy GUID or plugin name to installed target GUID/name."""
+        try:
+            raw = yaml.safe_load(map_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            return 0
+        if not isinstance(raw, dict):
+            return 0
+        count = 0
+        for src, dst in raw.items():
+            if not isinstance(src, str) or not isinstance(dst, str):
+                continue
+            s_clean = src.strip()
+            d_clean = dst.strip()
+            if not s_clean or not d_clean:
+                continue
+            if re.fullmatch(r"[0-9A-Fa-f]{32}", s_clean):
+                self.custom_remap[s_clean.upper()] = d_clean
+            else:
+                self.custom_remap[_norm_name(s_clean)] = d_clean
+            count += 1
+        return count
 
     def load_reaper_vst_ini(self, ini_path: Path) -> int:
         count = 0
         text = ini_path.read_text(encoding="utf-8", errors="replace")
-        # Matches both standard `Foo.vst3=ts,fourid{GUID,DisplayName[!!!VSTi]`
-        # and empty-display entries like `DX7_V.vst3=ts,fourid{GUID!!!VSTi`
-        pat = re.compile(r"^([^=\r\n]+\.vst3)=[^,]+,(\d+)\{([0-9A-Fa-f]{32})(?:,(.*)|(.*))$")
+        # Pass 1a: VST3 entries `Foo.vst3=ts,fourid{GUID,DisplayName[!!!VSTi]`
+        pat_vst3 = re.compile(r"^([^=\r\n]+\.vst3)=[^,]+,(\d+)\{([0-9A-Fa-f]{32})(?:,(.*)|(.*))$")
+        # Pass 1b: VST2 entries `Foo.dll=ts,fourid,DisplayName[!!!VSTi]` (supports optional signed int32)
+        pat_vst2 = re.compile(r"^([^=\r\n]+\.dll)=[^,]+,(-?\d+),(.*)$", re.IGNORECASE)
         for line in text.splitlines():
-            m = pat.match(line.strip())
-            if not m:
+            sline = line.strip()
+            m = pat_vst3.match(sline)
+            if m:
+                dll_name = m.group(1).strip()
+                fourid = int(m.group(2))
+                guid = m.group(3).upper()
+                raw_disp = (m.group(4) if m.group(4) is not None else (m.group(5) or "")).strip()
+                is_inst = raw_disp.endswith("!!!VSTi")
+                disp = raw_disp.removesuffix("!!!VSTi").strip()
+                if not disp:
+                    disp = Path(dll_name).stem.replace("_", " ").strip()
+                entry = VstCatalogEntry(
+                    dll_name=dll_name,
+                    fourid=fourid,
+                    guid=guid,
+                    display_name=disp,
+                    is_instrument=is_inst,
+                    is_vst2=False,
+                )
+                if guid not in self.by_guid:
+                    self.by_guid[guid] = entry
+                    count += 1
+                self._register_name_aliases(entry)
                 continue
-            dll_name = m.group(1).strip()
-            fourid = int(m.group(2))
-            guid = m.group(3).upper()
-            raw_disp = (m.group(4) if m.group(4) is not None else (m.group(5) or "")).strip()
-            is_inst = raw_disp.endswith("!!!VSTi")
-            disp = raw_disp.removesuffix("!!!VSTi").strip()
-            if not disp:
-                disp = Path(dll_name).stem.replace("_", " ").strip()
-            entry = VstCatalogEntry(
-                dll_name=dll_name,
-                fourid=fourid,
-                guid=guid,
-                display_name=disp,
-                is_instrument=is_inst,
-            )
-            if guid not in self.by_guid:
-                self.by_guid[guid] = entry
-                count += 1
-            self._register_name_aliases(entry)
-        # Second pass: index IPluginCompatibility & moduleinfo.json redirects
-        # (e.g. legacy Kontakt/Pianoteq/Serum/SerumFX FUID -> installed VST3 CID)
+
+            m2 = pat_vst2.match(sline)
+            if m2:
+                dll_name = m2.group(1).strip()
+                fourid = int(m2.group(2)) & 0xFFFFFFFF
+                raw_disp = m2.group(3).strip()
+                is_inst = raw_disp.endswith("!!!VSTi")
+                disp = raw_disp.removesuffix("!!!VSTi").strip()
+                if not disp:
+                    disp = Path(dll_name).stem.replace("_", " ").strip()
+                compat_guid = _make_vst2_compat_guid(fourid, Path(dll_name).stem)
+                entry2 = VstCatalogEntry(
+                    dll_name=dll_name,
+                    fourid=fourid,
+                    guid=compat_guid,
+                    display_name=disp,
+                    is_instrument=is_inst,
+                    is_vst2=True,
+                )
+                if fourid != 0 and fourid not in self.by_vst2_fourid:
+                    self.by_vst2_fourid[fourid] = entry2
+                    count += 1
+                if compat_guid not in self.by_guid:
+                    self.by_guid[compat_guid] = entry2
+                self._register_name_aliases(entry2)
+        # Pass 2: index IPluginCompatibility & moduleinfo.json redirects
         compat_pat = re.compile(
             r"^([0-9A-Fa-f]{32})=([0-9A-Fa-f]{32})\s*-\s*([^\s/]+)/(?:IPluginCompatibility|moduleinfo\.json)$"
         )
@@ -250,13 +333,39 @@ class VstCatalog:
 
     def _register_name_aliases(self, entry: VstCatalogEntry) -> None:
         base_disp = re.sub(r"\s*\([^)]*\)\s*$", "", entry.display_name).strip()
-        for alias in (entry.display_name, base_disp, Path(entry.dll_name).stem):
+        # Strip trailing "(18 out)" / "(64 out)" suffixes used by REAPER VST2 display names
+        base_disp_no_out = re.sub(r"\s*\(\d+\s+out\)\s*$", "", base_disp, flags=re.IGNORECASE).strip()
+        base_disp_no_vendor = re.sub(r"\s*\([^)]*\)\s*$", "", base_disp_no_out).strip()
+        stem = Path(entry.dll_name).stem
+        stem_no_x64 = re.sub(r"[_\s-]+x64$", "", stem, flags=re.IGNORECASE).strip()
+        for alias in (entry.display_name, base_disp, base_disp_no_out, base_disp_no_vendor, stem, stem_no_x64):
             k = _norm_name(alias)
-            if k and k not in self.by_name:
+            if not k:
+                continue
+            # Prefer installed REAPER VST3 (fourid != 0 and not is_vst2) over VST2 or uncached XML entries
+            prev = self.by_name.get(k)
+            if prev is None:
+                self.by_name[k] = entry
+            elif prev.fourid == 0 and entry.fourid != 0:
+                self.by_name[k] = entry
+            elif prev.is_vst2 and not entry.is_vst2 and entry.fourid != 0:
                 self.by_name[k] = entry
 
     def resolve(self, guid: str, name: str, is_instrument_hint: bool = False) -> VstCatalogEntry:
         clean_guid = guid.strip().upper().replace("-", "")
+        nk = _norm_name(name)
+
+        # 0. Optional user-provided custom remap override
+        if self.custom_remap:
+            remap_target = self.custom_remap.get(clean_guid) or self.custom_remap.get(nk)
+            if remap_target:
+                rt_up = remap_target.strip().upper()
+                if rt_up in self.by_guid:
+                    return self.by_guid[rt_up]
+                rt_nk = _norm_name(remap_target)
+                if rt_nk in self.by_name:
+                    return self.by_name[rt_nk]
+
         if len(clean_guid) == 32 and clean_guid in self.by_guid:
             hit = self.by_guid[clean_guid]
             # If matched only via legacy Steinberg cache (fourid==0), prefer an installed REAPER entry
@@ -269,7 +378,11 @@ class VstCatalog:
                         return cand
             return hit
 
-        nk = _norm_name(name)
+        # 1b. VST2-in-VST3 wrapper FUID ('565354' + 4B uniqueID + lowercased name) -> match installed REAPER VST2 .dll
+        vst2_fid = _extract_vst2_fourid_from_guid(clean_guid)
+        if vst2_fid is not None and vst2_fid in self.by_vst2_fourid:
+            return self.by_vst2_fourid[vst2_fid]
+
         if nk in self.by_name:
             hit = self.by_name[nk]
             if not hit.guid and len(clean_guid) == 32:
@@ -279,6 +392,7 @@ class VstCatalog:
                     guid=clean_guid,
                     display_name=hit.display_name,
                     is_instrument=hit.is_instrument or is_instrument_hint,
+                    is_vst2=hit.is_vst2,
                 )
             return hit
 

@@ -197,6 +197,10 @@ local function run_single_project(out_json, out_mid, do_render, save_staged, pre
     local pan = reaper.GetMediaTrackInfo_Value(tr, "D_PAN")
     local mute = reaper.GetMediaTrackInfo_Value(tr, "B_MUTE")
     local folder_depth = reaper.GetMediaTrackInfo_Value(tr, "I_FOLDERDEPTH")
+    local nchan = reaper.GetMediaTrackInfo_Value(tr, "I_NCHAN")
+    local mainsend = reaper.GetMediaTrackInfo_Value(tr, "B_MAINSEND")
+    local phase_inv = reaper.GetMediaTrackInfo_Value(tr, "B_PHASE")
+    local panmode = reaper.GetMediaTrackInfo_Value(tr, "I_PANMODE")
     local n_items = reaper.CountTrackMediaItems(tr)
     total_items = total_items + n_items
     local tr_notes = 0
@@ -212,15 +216,53 @@ local function run_single_project(out_json, out_mid, do_render, save_staged, pre
 
     local fx_cnt = reaper.TrackFX_GetCount(tr)
     local fxs = {}
+    local fx_details = {}
     for fi = 0, fx_cnt - 1 do
       local _, fx_name = reaper.TrackFX_GetFXName(tr, fi, "")
+      local fx_offline = reaper.TrackFX_GetOffline(tr, fi)
+      local fx_nump = reaper.TrackFX_GetNumParams(tr, fi)
       fxs[#fxs + 1] = json_escape(fx_name)
+      fx_details[#fx_details + 1] = string.format(
+        '{"name":%s,"offline":%s,"num_params":%d}',
+        json_escape(fx_name), fx_offline and "true" or "false", math.floor(fx_nump)
+      )
+    end
+
+    local n_recvs = reaper.GetTrackNumSends(tr, -1)
+    local recvs = {}
+    for ri = 0, n_recvs - 1 do
+      local src_tr = reaper.GetTrackSendInfo_Value(tr, -1, ri, "P_SRCTRACK")
+      local src_idx = -1
+      if src_tr then
+        src_idx = math.floor(reaper.GetMediaTrackInfo_Value(src_tr, "IP_TRACKNUMBER")) - 1
+      end
+      local r_vol = reaper.GetTrackSendInfo_Value(tr, -1, ri, "D_VOL")
+      local r_src_ch = math.floor(reaper.GetTrackSendInfo_Value(tr, -1, ri, "I_SRCCHAN"))
+      local r_dst_ch = math.floor(reaper.GetTrackSendInfo_Value(tr, -1, ri, "I_DSTCHAN"))
+      local r_midi = math.floor(reaper.GetTrackSendInfo_Value(tr, -1, ri, "I_MIDIFLAGS"))
+      local r_mode = math.floor(reaper.GetTrackSendInfo_Value(tr, -1, ri, "I_SENDMODE"))
+      recvs[#recvs + 1] = string.format(
+        '{"src_idx":%d,"vol":%.6f,"src_chan":%d,"dst_chan":%d,"midi_flags":%d,"mode":%d}',
+        src_idx, r_vol, r_src_ch, r_dst_ch, r_midi, r_mode
+      )
+    end
+
+    local n_envs = reaper.CountTrackEnvelopes(tr)
+    local envs = {}
+    for ei = 0, n_envs - 1 do
+      local env = reaper.GetTrackEnvelope(tr, ei)
+      local _, ename = reaper.GetEnvelopeName(env)
+      local epts = reaper.CountEnvelopePoints(env)
+      envs[#envs + 1] = string.format('{"name":%s,"points":%d}', json_escape(ename), math.floor(epts))
     end
 
     tracks_json[#tracks_json + 1] = string.format(
-      '{"index":%d,"name":%s,"volume":%.6f,"pan":%.6f,"mute":%s,"folder_depth":%d,"item_count":%d,"midi_note_count":%d,"fx":[%s]}',
+      '{"index":%d,"name":%s,"volume":%.6f,"pan":%.6f,"mute":%s,"folder_depth":%d,"nchan":%d,"mainsend":%s,"phase_invert":%s,"panmode":%d,"item_count":%d,"midi_note_count":%d,"fx":[%s],"fx_details":[%s],"receives":[%s],"envelopes":[%s]}',
       ti, json_escape(name), vol, pan, (mute ~= 0) and "true" or "false",
-      math.floor(folder_depth), n_items, tr_notes, table.concat(fxs, ",")
+      math.floor(folder_depth), math.floor(nchan), (mainsend ~= 0) and "true" or "false",
+      (phase_inv ~= 0) and "true" or "false", math.floor(panmode),
+      n_items, tr_notes, table.concat(fxs, ","), table.concat(fx_details, ","),
+      table.concat(recvs, ","), table.concat(envs, ",")
     )
   end
 

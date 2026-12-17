@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import struct
 import uuid
 from pathlib import Path
@@ -21,6 +22,7 @@ from cubase2reaper.rpp.vst_catalog import VstCatalog
 
 REAPER_MIDI_PPQ = 960
 REAPER_VST3_MAGIC = b":\xfbA+\xee^\xed\xfe"
+REAPER_VST2_TAIL_MAGIC = b"\xee\x5e\xed\xfe"
 
 
 def _rpp_quote(text: str) -> str:
@@ -32,6 +34,22 @@ def _db_to_linear(db: float) -> float:
     if db <= -140.0:
         return 0.0
     return 10.0 ** (db / 20.0)
+
+
+def _cubase_norm_fader_to_linear(norm: float) -> float:
+    """Convert Cubase normalized 0..1 automation fader value to REAPER linear gain (exact < 1e-6 dB).
+
+    Matches Cubase's calibrated piecewise-linear-in-gain taper (v = norm * 32767):
+      32767 -> 2.0 (+6.02 dB), 25856 -> 1.0 (0 dB), 18688 -> 0.5 (-6.02 dB), 0 -> 0.0 (-inf).
+    """
+    v = max(0.0, float(norm)) * 32767.0
+    if v <= 0.0:
+        return 0.0
+    if v >= 25856.0:
+        return min(4.0, 1.0 + (v - 25856.0) / 6911.0)
+    if v >= 18688.0:
+        return 0.5 + (v - 18688.0) / 14336.0
+    return 0.5 * ((v / 18688.0) ** 2.0)
 
 
 def _source_type_for_path(file_path: str) -> str:
@@ -83,6 +101,41 @@ def encode_reaper_vst3_chunks(
     return bytes(header), data_chunk
 
 
+def _unwrap_vst2_fxb_chunk(comp_state: bytes) -> bytes:
+    """Extract raw VST2 opaque bank chunk from Cubase 'VstW' + 'CcnK'/'FBCh' state wrapper."""
+    if not comp_state:
+        return b""
+    fxb = comp_state[16:] if comp_state.startswith(b"VstW") and len(comp_state) > 16 else comp_state
+    if fxb.startswith(b"CcnK") and len(fxb) >= 160 and fxb[8:12] == b"FBCh":
+        chk_len = struct.unpack_from(">I", fxb, 156)[0]
+        if 0 < chk_len <= len(fxb) - 160:
+            return fxb[160 : 160 + chk_len]
+    return b""
+
+
+def encode_reaper_vst2_chunks(
+    fourid: int,
+    component_state: bytes = b"",
+    num_inputs: int = 2,
+    num_outputs: int = 2,
+) -> tuple[bytes, bytes, bytes]:
+    """Build REAPER VST2 <VST> 3-block binary payload (header, opaque_chunk, footer)."""
+    opaque = _unwrap_vst2_fxb_chunk(component_state)
+    header = bytearray()
+    header += struct.pack("<I", fourid & 0xFFFFFFFF)
+    header += REAPER_VST2_TAIL_MAGIC
+    header += struct.pack("<I", num_inputs)
+    for ch in range(num_inputs):
+        header += struct.pack("<Q", 1 << ch if ch < 64 else 0)
+    header += struct.pack("<I", num_outputs)
+    for ch in range(num_outputs):
+        header += struct.pack("<Q", 1 << ch if ch < 64 else 0)
+    header += struct.pack("<II", len(opaque), 1 if opaque else 0)
+    header += b"\x00\x00\x10\x00"
+    footer = b"\x00\x00\x10\x00\x00\x00"
+    return bytes(header), opaque, footer
+
+
 def _adapt_vst3_component_state(comp_state: bytes, src_guid: str, target_guid: str) -> bytes:
     """Adapt legacy VST2-wrapped ('VstW') component state when migrating to a native JUCE VST3 ('ABCDEF019182FAEB...')."""
     if (
@@ -102,11 +155,40 @@ def _adapt_vst3_component_state(comp_state: bytes, src_guid: str, target_guid: s
     return comp_state
 
 
+def _emit_vst_parmenv(
+    project: ProjectIR,
+    lane: AutomationLane,
+    indent: str,
+) -> list[str]:
+    """Emit a REAPER <PARMENV> block bound via VST3 Vst::ParamID (`-1:<vst3_param_id>`)."""
+    if not lane.points or lane.vst_param_id is None:
+        return []
+    eguid = "{" + str(uuid.uuid4()).upper() + "}"
+    lines = [
+        f"{indent}<PARMENV -1:{lane.vst_param_id} 0 1 0.5",
+        f"{indent}  EGUID {eguid}",
+        f"{indent}  ACT 1 -1",
+        f"{indent}  VIS 1 1 1",
+        f"{indent}  LANEHEIGHT 0 0",
+        f"{indent}  ARM 0",
+        f"{indent}  DEFSHAPE 0 -1 -1",
+    ]
+    for pt in lane.points:
+        sec = _tick_to_reaper_seconds(project, pt.tick)
+        val = max(0.0, min(1.0, float(pt.value)))
+        lines.append(f"{indent}  PT {sec:.9f} {val:.6f} 0")
+    lines.append(f"{indent}>")
+    return lines
+
+
 def _emit_vst3_plugin(
     plug: PluginInstance,
     catalog: VstCatalog,
     include_state: bool,
     indent: str,
+    project: ProjectIR | None = None,
+    parmenvs: list[AutomationLane] | None = None,
+    track_num_channels: int = 2,
 ) -> list[str]:
     entry = catalog.resolve(plug.guid, plug.name, is_instrument_hint=plug.is_instrument)
     fxid = "{" + str(uuid.uuid4()).upper() + "}"
@@ -116,14 +198,40 @@ def _emit_vst3_plugin(
         f"{indent}BYPASS {bypass_flag} 0 0",
         f"{indent}<VST {_rpp_quote(entry.rpp_vst_name)} {_rpp_quote(entry.dll_name)} 0 \"\" {entry.rpp_id_token} \"\"",
     ]
-    if include_state and plug.component_state:
-        num_in = 0 if entry.is_instrument else 2
-        comp = _adapt_vst3_component_state(plug.component_state, plug.guid, entry.guid)
+    if entry.is_instrument:
+        num_in = 0
+    elif plug.sidechain_bus_uid is not None or track_num_channels >= 4:
+        num_in = 4
+    else:
+        num_in = 2
+    num_out = max(2, min(64, int(plug.num_outputs or 2)))
+
+    if entry.is_vst2:
+        raw_comp = plug.component_state if include_state else b""
+        hdr, opaque, ftr = encode_reaper_vst2_chunks(
+            entry.fourid,
+            raw_comp,
+            num_inputs=num_in,
+            num_outputs=num_out,
+        )
+        lines.extend(_b64_lines(hdr, indent + "  "))
+        if opaque:
+            lines.extend(_b64_lines(opaque, indent + "  "))
+        lines.extend(_b64_lines(ftr, indent + "  "))
+    else:
+        if include_state and plug.component_state:
+            comp = _adapt_vst3_component_state(plug.component_state, plug.guid, entry.guid)
+            ctrl = plug.controller_state
+        else:
+            comp = b""
+            ctrl = b""
+        # Always emit minimal REAPER data_con + data_chunk header: without it REAPER loads an
+        # uninstantiated 3-param shell and silently drops multi-out pin routing and <PARMENV> lanes.
         data_con, data_chunk = encode_reaper_vst3_chunks(
             comp,
-            plug.controller_state,
+            ctrl,
             num_inputs=num_in,
-            num_outputs=2,
+            num_outputs=num_out,
         )
         lines.extend(_b64_lines(data_con, indent + "  "))
         lines.extend(_b64_lines(data_chunk, indent + "  "))
@@ -132,10 +240,63 @@ def _emit_vst3_plugin(
             f"{indent}>",
             f"{indent}FLOATPOS 0 0 0 0",
             f"{indent}FXID {fxid}",
-            f"{indent}WAK 0 0",
         ]
     )
+    if project is not None and parmenvs:
+        for lane in parmenvs:
+            lines.extend(_emit_vst_parmenv(project, lane, indent=indent))
+    lines.append(f"{indent}WAK 0 0")
     return lines
+
+
+def _match_parmenvs_to_plugins(
+    ordered_plugins: list[PluginInstance],
+    automations: list[AutomationLane] | None,
+    catalog: VstCatalog,
+) -> dict[int, list[AutomationLane]]:
+    """Assign each vst_param AutomationLane to the best matching plugin index in `ordered_plugins`."""
+    assigned: dict[int, list[AutomationLane]] = {}
+    if not ordered_plugins or not automations:
+        return assigned
+    resolved_guids = [
+        catalog.resolve(p.guid, p.name, is_instrument_hint=p.is_instrument).guid.upper()
+        for p in ordered_plugins
+    ]
+    for lane in automations:
+        if lane.param_type != "vst_param" or lane.vst_param_id is None or not lane.points:
+            continue
+        lg = lane.plugin_guid.strip().upper()
+        target_idx: int | None = None
+        # Pass 1: exact (guid, is_instrument, slot_index)
+        for idx, p in enumerate(ordered_plugins):
+            if (
+                lg
+                and (p.guid.upper() == lg or resolved_guids[idx] == lg)
+                and p.is_instrument == lane.plugin_is_instrument
+                and lane.plugin_slot_index is not None
+                and p.slot_index == lane.plugin_slot_index
+            ):
+                target_idx = idx
+                break
+        # Pass 2: (guid, is_instrument)
+        if target_idx is None:
+            for idx, p in enumerate(ordered_plugins):
+                if (
+                    lg
+                    and (p.guid.upper() == lg or resolved_guids[idx] == lg)
+                    and p.is_instrument == lane.plugin_is_instrument
+                ):
+                    target_idx = idx
+                    break
+        # Pass 3: guid match regardless of instrument flag
+        if target_idx is None and lg:
+            for idx, p in enumerate(ordered_plugins):
+                if p.guid.upper() == lg or resolved_guids[idx] == lg:
+                    target_idx = idx
+                    break
+        if target_idx is not None:
+            assigned.setdefault(target_idx, []).append(lane)
+    return assigned
 
 
 def _emit_fxchain(
@@ -144,6 +305,9 @@ def _emit_fxchain(
     include_state: bool,
     tag_name: str = "FXCHAIN",
     indent: str = "    ",
+    project: ProjectIR | None = None,
+    automations: list[AutomationLane] | None = None,
+    track_num_channels: int = 2,
 ) -> list[str]:
     if not plugins:
         return []
@@ -159,8 +323,19 @@ def _emit_fxchain(
         plugins,
         key=lambda p: 0 if catalog.resolve(p.guid, p.name, is_instrument_hint=p.is_instrument).is_instrument else 1,
     )
-    for plug in ordered:
-        lines.extend(_emit_vst3_plugin(plug, catalog, include_state=include_state, indent=indent + "  "))
+    parmenv_map = _match_parmenvs_to_plugins(ordered, automations, catalog)
+    for idx, plug in enumerate(ordered):
+        lines.extend(
+            _emit_vst3_plugin(
+                plug,
+                catalog,
+                include_state=include_state,
+                indent=indent + "  ",
+                project=project,
+                parmenvs=parmenv_map.get(idx),
+                track_num_channels=track_num_channels,
+            )
+        )
     lines.append(f"{indent}>")
     return lines
 
@@ -233,13 +408,40 @@ def _emit_automation(project: ProjectIR, lane: AutomationLane) -> list[str]:
         sec = _tick_to_reaper_seconds(project, pt.tick)
         shape = 0
         if lane.param_type == "volume":
-            # Cubase normalized 0..1 fader approximation -> REAPER linear gain (0.789 ~ unity 1.0)
-            val = max(0.0, min(4.0, (max(0.0, pt.value) / 0.789) ** 2.0))
+            val = _cubase_norm_fader_to_linear(pt.value)
         elif lane.param_type == "pan":
             # REAPER <PANENV2> polarity is inverted vs track VOLPAN: +1.0 = Hard Left, -1.0 = Hard Right
             val = max(-1.0, min(1.0, (0.5 - pt.value) * 2.0))
         else:
             # REAPER <MUTEENV> polarity is inverted vs track MUTESOLO: 0.0 = Muted, 1.0 = Unmuted (square step)
+            val = 0.0 if pt.value >= 0.5 else 1.0
+            shape = 1
+        lines.append(f"      PT {sec:.9f} {val:.6f} {shape}")
+    lines.append("    >")
+    return lines
+
+
+def _emit_aux_automation(project: ProjectIR, lane: AutomationLane) -> list[str]:
+    """Emit REAPER <AUXVOLENV> or <AUXMUTEENV> directly below the corresponding AUXRECV line."""
+    if not lane.points or lane.param_type not in ("send_level", "send_mute"):
+        return []
+    tag = "AUXVOLENV" if lane.param_type == "send_level" else "AUXMUTEENV"
+    def_shape = 1 if lane.param_type == "send_mute" else 0
+    lines = [
+        f"    <{tag}",
+        "      ACT 1 -1",
+        "      VIS 1 1 1",
+        "      LANEHEIGHT 0 0",
+        "      ARM 0",
+        f"      DEFSHAPE {def_shape} -1 -1",
+    ]
+    for pt in lane.points:
+        sec = _tick_to_reaper_seconds(project, pt.tick)
+        if lane.param_type == "send_level":
+            val = _cubase_norm_fader_to_linear(pt.value)
+            shape = 0
+        else:
+            # Cubase send mute: >= 0.5 means muted -> REAPER AUXMUTEENV 0.0 = Muted, 1.0 = Unmuted
             val = 0.0 if pt.value >= 0.5 else 1.0
             shape = 1
         lines.append(f"      PT {sec:.9f} {val:.6f} {shape}")
@@ -323,6 +525,29 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
         ch = pc.channel & 0x0F
         events.append((t_rel, 0, f"{0xC0 | ch:02x} {pc.program & 0x7F:02x}"))
 
+    for at in part.aftertouches:
+        if at.muted:
+            continue
+        t_rel = max(0, round((at.tick - item_start_tick) * scale))
+        ch = at.channel & 0x0F
+        if at.pitch is None:
+            events.append((t_rel, 0, f"{0xD0 | ch:02x} {at.value & 0x7F:02x} 00"))
+        else:
+            events.append((t_rel, 0, f"{0xA0 | ch:02x} {at.pitch & 0x7F:02x} {at.value & 0x7F:02x}"))
+
+    for sx in part.sysex_events:
+        if sx.muted or not sx.data:
+            continue
+        t_rel = max(0, round((sx.tick - item_start_tick) * scale))
+        raw_sx = sx.data
+        if raw_sx.startswith(b"\xf0"):
+            raw_sx = raw_sx[1:]
+        if raw_sx.endswith(b"\xf7"):
+            raw_sx = raw_sx[:-1]
+        if raw_sx:
+            b64_sx = base64.b64encode(raw_sx).decode("ascii")
+            events.append((t_rel, 0, f"__SYSEX__:{b64_sx}"))
+
     events.sort(key=lambda x: (x[0], x[1]))
 
     lines = [
@@ -343,7 +568,13 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
     for tick_rel, _, hex_msg in events:
         dt = max(0, tick_rel - last_t)
         last_t = tick_rel
-        lines.append(f"        E {dt} {hex_msg}")
+        if hex_msg.startswith("__SYSEX__:"):
+            b64_sx = hex_msg.removeprefix("__SYSEX__:")
+            lines.append(f"        <X {dt} 0")
+            lines.append(f"          {b64_sx}")
+            lines.append("        >")
+        else:
+            lines.append(f"        E {dt} {hex_msg}")
 
     end_rel = max(last_t, round((item_end_tick - item_start_tick) * scale))
     lines.append(f"        E {max(0, end_rel - last_t)} b0 7b 00")
@@ -351,14 +582,30 @@ def _emit_midi_item(project: ProjectIR, part: MidiPart) -> list[str]:
     return lines
 
 
-def _emit_audio_item(project: ProjectIR, ev: AudioEvent) -> list[str]:
+def _emit_audio_item(
+    project: ProjectIR,
+    ev: AudioEvent,
+    audio_base_dir: Path | None = None,
+) -> list[str]:
     sr = ev.clip.sample_rate if (ev.clip and ev.clip.sample_rate > 0) else float(project.sample_rate)
     pos_sec = _tick_to_reaper_seconds(project, ev.start_tick)
     len_sec = max(0.001, ev.length_frames / sr)
     soffs_sec = max(0.0, ev.src_offset_frames / sr)
     file_path = ev.clip.file_path if ev.clip else ""
     src_type = _source_type_for_path(file_path)
+    if file_path and audio_base_dir is not None:
+        try:
+            rel_p = os.path.relpath(file_path, str(audio_base_dir))
+            if not rel_p.startswith(".."):
+                file_path = rel_p
+        except ValueError:
+            pass
     posix_path = file_path.replace("\\", "/")
+    # Map Cubase fade curve [0..1] (0.5=linear) -> REAPER curvature [-1..1] (0=linear)
+    fi_curv = max(-1.0, min(1.0, (ev.fade_in_curve - 0.5) * 2.0))
+    fo_curv = max(-1.0, min(1.0, (ev.fade_out_curve - 0.5) * 2.0))
+    fi_shape = 0 if abs(fi_curv) < 1e-4 else 1
+    fo_shape = 0 if abs(fo_curv) < 1e-4 else 1
 
     lines = [
         "    <ITEM",
@@ -367,8 +614,8 @@ def _emit_audio_item(project: ProjectIR, ev: AudioEvent) -> list[str]:
         "      LOOP 0",
         f"      SOFFS {soffs_sec:.9f}",
         f"      VOLPAN {ev.linear_gain:.6f} 0 1 -1",
-        f"      FADEIN 1 {ev.fade_in_sec:.6f} 0 1 0 0 0",
-        f"      FADEOUT 1 {ev.fade_out_sec:.6f} 0 1 0 0 0",
+        f"      FADEIN {fi_shape} {ev.fade_in_sec:.6f} 0 1 0 {fi_curv:.4f} 0",
+        f"      FADEOUT {fo_shape} {ev.fade_out_sec:.6f} 0 1 0 {fo_curv:.4f} 0",
         f"      MUTE {1 if ev.muted else 0} 0",
         f"      NAME {_rpp_quote(ev.name)}",
     ]
@@ -387,9 +634,10 @@ def _emit_audio_item(project: ProjectIR, ev: AudioEvent) -> list[str]:
 def _emit_track(
     project: ProjectIR,
     tr: Track,
-    receives: list[tuple[int, float, bool]],
+    receives: list[tuple[int, float, bool, int, int, int, list[AutomationLane]]],
     catalog: VstCatalog,
     include_vst_state: bool,
+    audio_base_dir: Path | None = None,
 ) -> list[str]:
     vol_lin = _db_to_linear(tr.volume_db)
     pan = max(-1.0, min(1.0, tr.pan))
@@ -403,32 +651,78 @@ def _emit_track(
     else:
         isbus = "0 0"
 
+    nchan = max(2, min(64, int(tr.num_channels or 2)))
+    if nchan % 2 == 1:
+        nchan = min(64, nchan + 1)
+
     lines = [
         "  <TRACK",
         f"    NAME {_rpp_quote(tr.name)}",
-        f"    VOLPAN {vol_lin:.6f} {pan:.6f} -1 -1 1",
-        f"    MUTESOLO {mute_flag} {solo_flag} 0",
-        f"    ISBUS {isbus}",
-        "    MAINSEND 1 0",
     ]
-    # Emit AUXRECV lines on destination tracks for resolved sends
-    for src_idx, level_db, pre_fader in receives:
+    if tr.pan_mode == 6:
+        d_l = max(-1.0, min(1.0, tr.dual_pan_l))
+        d_r = max(-1.0, min(1.0, tr.dual_pan_r))
+        lines.append("    PANMODE 6")
+        lines.append(f"    VOLPAN {vol_lin:.6f} {pan:.6f} -1 {d_l:.6f} {d_r:.6f}")
+    else:
+        lines.append(f"    VOLPAN {vol_lin:.6f} {pan:.6f} -1 -1 1")
+    lines.append(f"    MUTESOLO {mute_flag} {solo_flag} 0")
+    if tr.phase_invert:
+        lines.append("    IPHASE 1")
+    lines.append(f"    ISBUS {isbus}")
+    if nchan != 2:
+        lines.append(f"    NCHAN {nchan}")
+    lines.append(f"    MAINSEND {1 if tr.main_send else 0} 0")
+
+    # Emit AUXRECV lines (and attached <AUXVOLENV>/<AUXMUTEENV>) on destination tracks
+    for src_idx, level_db, pre_fader, src_chan, dst_chan, midi_flags, aux_envs in receives:
         mode = 3 if pre_fader else 0
         gain = _db_to_linear(level_db)
-        lines.append(f"    AUXRECV {src_idx} {mode} {gain:.6f} 0 0 0 0 0 0 -1:U 0 -1 ''")
+        lines.append(
+            f"    AUXRECV {src_idx} {mode} {gain:.6f} 0 0 0 0 {src_chan} {dst_chan} -1:U {midi_flags} -1 ''"
+        )
+        for aux_lane in aux_envs:
+            lines.extend(_emit_aux_automation(project, aux_lane))
 
-    # Emit track automation envelopes
+    # Emit Cubase Pre-Gain (InputGain) as REAPER Pre-FX <VOLENV> envelope so gain staging precedes inserts
+    if abs(tr.input_gain_db) > 0.01:
+        pre_lin = max(0.0, min(16.0, _db_to_linear(tr.input_gain_db)))
+        lines.extend(
+            [
+                "    <VOLENV",
+                "      ACT 1 -1",
+                "      VIS 0 1 1",
+                "      LANEHEIGHT 0 0",
+                "      ARM 0",
+                "      DEFSHAPE 0 -1 -1",
+                f"      PT 0.000000000 {pre_lin:.6f} 0",
+                "    >",
+            ]
+        )
+
+    # Emit track channel automation envelopes
     for lane in tr.automations:
         lines.extend(_emit_automation(project, lane))
 
-    # Emit VST3 FX chain
+    # Emit VST3 / VST2 FX chain (with attached <PARMENV> VST3 parameter envelopes)
     if tr.plugin_chain:
-        lines.extend(_emit_fxchain(tr.plugin_chain, catalog, include_state=include_vst_state, tag_name="FXCHAIN", indent="    "))
+        lines.extend(
+            _emit_fxchain(
+                tr.plugin_chain,
+                catalog,
+                include_state=include_vst_state,
+                tag_name="FXCHAIN",
+                indent="    ",
+                project=project,
+                automations=tr.automations,
+                track_num_channels=nchan,
+            )
+        )
 
     for mp in tr.midi_parts:
         lines.extend(_emit_midi_item(project, mp))
     for ae in tr.audio_events:
-        lines.extend(_emit_audio_item(project, ae))
+        lines.extend(_emit_audio_item(project, ae, audio_base_dir=audio_base_dir))
     lines.append("  >")
     return lines
 
@@ -437,6 +731,7 @@ def emit_rpp(
     project: ProjectIR,
     catalog: VstCatalog | None = None,
     include_vst_state: bool = True,
+    audio_base_dir: Path | None = None,
 ) -> str:
     """Serialize a ProjectIR into a UTF-8 REAPER .rpp project string."""
     cat = catalog if catalog is not None else VstCatalog.load_default()
@@ -460,6 +755,11 @@ def emit_rpp(
         "    ZXZhdxgAAQ==",
         "  >",
     ]
+    if abs(project.master_volume_db) > 0.01:
+        m_lin = _db_to_linear(project.master_volume_db)
+        lines.append(f"  MASTER_VOLUME {m_lin:.6f} 0 -1 -1 0")
+    if project.master_mute:
+        lines.append("  MASTERMUTESOLO 1")
 
     if project.master_plugins:
         lines.extend(
@@ -469,6 +769,8 @@ def emit_rpp(
                 include_state=include_vst_state,
                 tag_name="MASTERFXLIST",
                 indent="  ",
+                project=project,
+                automations=project.master_automations,
             )
         )
     for lane in project.master_automations:
@@ -481,7 +783,7 @@ def emit_rpp(
             lines.append("    DEFSHAPE 0 -1 -1")
             for pt in lane.points:
                 sec = _tick_to_reaper_seconds(project, pt.tick)
-                val = max(0.0, min(4.0, (max(0.0, pt.value) / 0.789) ** 2.0))
+                val = _cubase_norm_fader_to_linear(pt.value)
                 lines.append(f"    PT {sec:.9f} {val:.6f} 0")
             lines.append("  >")
 
@@ -530,8 +832,8 @@ def emit_rpp(
                 lines.append(f"    PT {sec:.9f} {bpm:.6f} {shape}")
         lines.append("  >")
 
-    # Build AUXRECV table: dest_track_index -> list[(src_track_index, level_db, pre_fader)]
-    # Prefer FX/Group bus tracks when names collide and ignore empty names.
+    # Build AUXRECV table: dest_track_index -> list[(src_idx, level_db, pre_fader, src_chan, dst_chan, midi_flags)]
+    # Prefer explicit dest_track_index (exact multi-out / Rack links), then FX/Group bus names.
     name_to_idx: dict[str, int] = {}
     for i, tr in enumerate(project.tracks):
         key = tr.name.strip().lower()
@@ -539,15 +841,26 @@ def emit_rpp(
             continue
         if key not in name_to_idx or tr.kind in ("fx", "group"):
             name_to_idx[key] = i
-    receives_by_dest: dict[int, list[tuple[int, float, bool]]] = {}
+    receives_by_dest: dict[int, list[tuple[int, float, bool, int, int, int, list[AutomationLane]]]] = {}
     for src_i, tr in enumerate(project.tracks):
+        # Index source track send automations by 1-based SendFolder slot index
+        send_autos_by_slot: dict[int, list[AutomationLane]] = {}
+        for lane in tr.automations:
+            if lane.param_type in ("send_level", "send_mute") and lane.points and lane.plugin_slot_index is not None:
+                send_autos_by_slot.setdefault(lane.plugin_slot_index, []).append(lane)
         for snd in tr.sends:
             if not snd.enabled:
                 continue
-            key = snd.dest_name.strip().lower()
-            dest_i = name_to_idx.get(key) if key else None
+            if snd.dest_track_index is not None and 0 <= snd.dest_track_index < len(project.tracks):
+                dest_i: int | None = snd.dest_track_index
+            else:
+                key = snd.dest_name.strip().lower()
+                dest_i = name_to_idx.get(key) if key else None
             if dest_i is not None and dest_i != src_i:
-                receives_by_dest.setdefault(dest_i, []).append((src_i, snd.level_db, snd.pre_fader))
+                aux_envs = send_autos_by_slot.get(snd.slot_index, []) if snd.slot_index is not None else []
+                receives_by_dest.setdefault(dest_i, []).append(
+                    (src_i, snd.level_db, snd.pre_fader, snd.src_chan, snd.dst_chan, snd.midi_flags, aux_envs)
+                )
 
     for i, tr in enumerate(project.tracks):
         lines.extend(
@@ -557,6 +870,7 @@ def emit_rpp(
                 receives=receives_by_dest.get(i, []),
                 catalog=cat,
                 include_vst_state=include_vst_state,
+                audio_base_dir=audio_base_dir,
             )
         )
 
@@ -569,11 +883,17 @@ def write_rpp(
     out_path: str | Path,
     catalog: VstCatalog | None = None,
     include_vst_state: bool = True,
+    relative_audio: bool = False,
 ) -> Path:
     dst = Path(out_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(
-        emit_rpp(project, catalog=catalog, include_vst_state=include_vst_state),
+        emit_rpp(
+            project,
+            catalog=catalog,
+            include_vst_state=include_vst_state,
+            audio_base_dir=dst.parent if relative_audio else None,
+        ),
         encoding="utf-8",
     )
     return dst
@@ -661,6 +981,30 @@ def export_ir_to_midi(
                         mido.Message("program_change", channel=pc.channel & 0x0F, program=pc.program & 0x7F, time=0),
                     )
                 )
+            for at in part.aftertouches:
+                if at.muted:
+                    continue
+                if at.pitch is None:
+                    msg = mido.Message("aftertouch", channel=at.channel & 0x0F, value=at.value & 0x7F, time=0)
+                else:
+                    msg = mido.Message("polytouch", channel=at.channel & 0x0F, note=at.pitch & 0x7F, value=at.value & 0x7F, time=0)
+                raw_evs.append((max(0, round(at.tick + shift_ticks)), 0, msg))
+            for sx in part.sysex_events:
+                if sx.muted or not sx.data:
+                    continue
+                raw_sx = sx.data
+                if raw_sx.startswith(b"\xf0"):
+                    raw_sx = raw_sx[1:]
+                if raw_sx.endswith(b"\xf7"):
+                    raw_sx = raw_sx[:-1]
+                if raw_sx:
+                    raw_evs.append(
+                        (
+                            max(0, round(sx.tick + shift_ticks)),
+                            0,
+                            mido.Message("sysex", data=list(raw_sx), time=0),
+                        )
+                    )
 
         if trim_overlaps:
             all_notes.sort(key=lambda x: (x[2], x[3], x[0], x[1]))

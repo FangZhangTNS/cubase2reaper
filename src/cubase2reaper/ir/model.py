@@ -63,6 +63,22 @@ class MidiProgramChange:
 
 
 @dataclass(slots=True)
+class MidiAftertouch:
+    tick: float
+    channel: int
+    value: int  # 0..127 pressure
+    pitch: int | None = None  # None = Channel Pressure (0xD0), 0..127 = Poly Aftertouch (0xA0)
+    muted: bool = False
+
+
+@dataclass(slots=True)
+class MidiSysEx:
+    tick: float
+    data: bytes  # Raw SysEx bytes (excluding or including F0/F7)
+    muted: bool = False
+
+
+@dataclass(slots=True)
 class MidiPart:
     name: str
     start_tick: float
@@ -72,6 +88,8 @@ class MidiPart:
     ccs: list[MidiCC] = field(default_factory=list)
     pitch_bends: list[MidiPitchBend] = field(default_factory=list)
     program_changes: list[MidiProgramChange] = field(default_factory=list)
+    aftertouches: list[MidiAftertouch] = field(default_factory=list)
+    sysex_events: list[MidiSysEx] = field(default_factory=list)
     muted: bool = False
 
 
@@ -94,6 +112,8 @@ class AudioEvent:
     linear_gain: float = 1.0
     fade_in_sec: float = 0.0
     fade_out_sec: float = 0.0
+    fade_in_curve: float = 0.5  # Cubase 0.0..1.0 (0.5 = linear)
+    fade_out_curve: float = 0.5
     clip: AudioClipRef | None = None
     muted: bool = False
 
@@ -106,6 +126,10 @@ class PluginInstance:
     bypass: bool = False
     component_state: bytes = b""
     controller_state: bytes = b""
+    num_outputs: int = 2
+    slot_index: int | None = None  # 1-based Insert slot index (None for Synth Slot)
+    id_string: str = ""  # Cubase instance IDString (e.g. '<FUID>-0')
+    sidechain_bus_uid: int | None = None  # Cubase 'Sidechain Bus Id 0'
 
 
 @dataclass(slots=True)
@@ -114,6 +138,12 @@ class SendRoute:
     level_db: float = 0.0
     pre_fader: bool = False
     enabled: bool = True
+    src_chan: int = 0  # -1 = MIDI-only (no audio), 0 = stereo 1/2, 2 = stereo 3/4, ...
+    dst_chan: int = 0
+    midi_flags: int = 0  # 0 = all MIDI, 31 (0x1F) = audio-only (no MIDI), src|(dst<<5) = channel map
+    dest_track_index: int | None = None
+    slot_index: int | None = None  # 1-based SendFolder slot index (1..8) for send automation binding
+    is_sidechain: bool = False
 
 
 @dataclass(slots=True)
@@ -124,19 +154,37 @@ class AutomationPoint:
 
 @dataclass(slots=True)
 class AutomationLane:
-    param_type: str  # "volume" | "pan" | "mute" | "unknown"
+    param_type: str  # "volume" | "pan" | "mute" | "vst_param" | "send_level" | "send_mute" | "unknown"
     points: list[AutomationPoint] = field(default_factory=list)
+    plugin_guid: str = ""
+    plugin_is_instrument: bool = False
+    plugin_slot_index: int | None = None
+    vst_param_id: int | None = None
+    param_name: str = ""
 
 
 @dataclass(slots=True)
 class Track:
     name: str
-    kind: str  # "folder" | "midi" | "instrument" | "audio" | "group" | "fx"
+    kind: str  # "folder" | "midi" | "instrument" | "instrument_out" | "audio" | "group" | "fx"
     folder_depth: int = 0  # REAPER ISBUS/folder delta: 1=open, 0=normal, -k=close k levels
     volume_db: float = 0.0
     pan: float = 0.0  # -1.0 (L) .. 0.0 (C) .. +1.0 (R)
+    pan_mode: int = 0  # 0 = Balance (default), 6 = Dual Pan (Cubase Stereo Combined Panner)
+    dual_pan_l: float = -1.0  # -1.0..1.0 when pan_mode == 6
+    dual_pan_r: float = 1.0  # -1.0..1.0 when pan_mode == 6
+    phase_invert: bool = False  # Cubase InputPhase -> REAPER IPHASE 1
+    input_gain_db: float = 0.0  # Cubase channel Pre-Gain (dB)
     mute: bool = False
     solo: bool = False
+    num_channels: int = 2  # REAPER NCHAN (even 2..64 for multi-out / sidechain tracks)
+    main_send: bool = True  # REAPER MAINSEND (False for Group-routed or MIDI-to-Rack feeder tracks)
+    bus_uid: int | None = None
+    output_bus_uid: int | None = None  # Cubase OutputBusValue -> target Group Bus UID
+    output_index: int | None = None  # Cubase Multi-out Output Index (>0 for sub-output tracks)
+    midi_target_id: str = ""  # MMidiTrack header target Rack instance IDString
+    midi_channel: int | None = None  # MMidiTrack header 0..15 target channel (None = Any)
+    track_delay_ms: float = 0.0  # Track MIDI/audio timing offset in ms
     midi_parts: list[MidiPart] = field(default_factory=list)
     audio_events: list[AudioEvent] = field(default_factory=list)
     plugins: list[str] = field(default_factory=list)
@@ -156,6 +204,8 @@ class ProjectIR:
     time_sigs: list[TimeSigPoint] = field(default_factory=list)
     markers: list[Marker] = field(default_factory=list)
     tracks: list[Track] = field(default_factory=list)
+    master_volume_db: float = 0.0
+    master_mute: bool = False
     master_plugins: list[PluginInstance] = field(default_factory=list)
     master_automations: list[AutomationLane] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
